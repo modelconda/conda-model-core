@@ -1,0 +1,423 @@
+"""Engine -> argv hand-off: the single source of truth for run/chat/serve dispatch.
+
+Both the conda plugin (``conda model run|chat|serve``) and the pixi-side CLI (``conda-model-run
+run|chat|serve``) resolve a model NAME to a ``conda-model.json`` pointer, materialize its weights
+lazily, and then hand off to the ENGINE'S OWN binary. That last step -- pick the binary for the
+pointer's engine/task, build its argv, forward the user's post-``--`` flags, and (for llama-cli)
+strip the interactive banner -- is what lives here, so it cannot drift between the two front ends.
+
+conda-FREE by construction (only ``os``/``glob``/``subprocess``): the plugin imports these handlers,
+and so does the runtime CLI that ships to pixi. We reimplement NO inference -- every handler is a
+thin ``subprocess`` hand-off to a binary the engine package installed (``llama-cli``, ``mlx_lm.*``,
+``vllm``, ``whisper-cli``, ``llama-mtmd-cli``).
+
+Message prefix: the caller sets ``MSG_PREFIX`` -- ``"conda model"`` for the plugin (keeps its output
+byte-identical), ``"conda-model-run"`` for the pixi CLI -- so diagnostics name the verb the user
+actually typed. Everything else about the hand-off is identical on both sides.
+"""
+
+from __future__ import annotations
+
+import glob
+import os
+import subprocess
+import sys
+
+# Set by the front end before dispatching (see module docstring). Default keeps the plugin's text.
+MSG_PREFIX = "conda model"
+
+
+def _err(msg: str) -> None:
+    print(msg, file=sys.stderr)
+
+
+def _strip_llama_cli_banner(out: str, prompt: str) -> str:
+    """Return only the generated text from llama-cli's one-shot stdout.
+
+    llama-cli (conversation/-st mode) prints an interactive-UI preamble (a logo, a build/model header,
+    an "available commands:" list) then echoes the prompt as ``> <prompt>``, THEN the answer, then a
+    ``[ Prompt: .. t/s ]`` timing line and ``Exiting...``. We keep the slice between the prompt-echo
+    and the timing/exit trailer. If we can't find the markers (a future llama.cpp reshuffle), we return
+    the raw output rather than risk swallowing the answer -- degrade to noisy, never to empty.
+    """
+    lines = out.splitlines()
+    start = None
+    for i, ln in enumerate(lines):
+        s = ln.strip()
+        # The prompt echo line: "> <prompt>" (prompt may be truncated/wrapped, so match the "> " lead
+        # and, when possible, the prompt text). Take the LAST such line before generation.
+        if s.startswith(">"):
+            start = i
+    if start is None:
+        return out  # markers gone -> don't risk hiding the answer
+    body = []
+    for ln in lines[start + 1:]:
+        s = ln.strip()
+        if s.startswith("[ Prompt:") or s == "Exiting..." or s.startswith("[ EOG"):
+            break
+        body.append(ln)
+    text = "\n".join(body).strip()
+    return (text + "\n") if text else out
+
+
+def _run_llamacpp(prefix: str, weights: str, prompt: str, extra: list[str] | None = None) -> int:
+    """ONE-SHOT delegate to the engine's own llama.cpp binary. We do not reimplement inference.
+
+    llama.cpp renamed/removed binaries across versions: older builds ship ``llama-run`` (weights +
+    prompt as positional args); newer builds (>=~0.0.10000) dropped it in favor of ``llama-cli``
+    (``-m <weights> -p <prompt>``). We prefer ``llama-run`` when present and fall back to ``llama-cli``
+    so a fresh install (which pulls the LATEST llama.cpp) still runs -- the whole point of the demo.
+    Interactive chat lives in ``_chat_llamacpp``; this path always has a prompt (``_cmd_run`` guards).
+    ``extra`` = user's post-`--` native flags, appended so they reach the llama.cpp binary.
+    """
+    extra = extra or []
+    bindir = os.path.join(prefix, "bin")
+    llama_run = os.path.join(bindir, "llama-run")
+    llama_cli = os.path.join(bindir, "llama-cli")
+
+    if os.path.isfile(llama_run):
+        # llama-run: positional `<weights> <prompt>`, already prints only the generated text. It would
+        # await interactive turns unless stdin is at EOF, so feed /dev/null for a clean one-shot.
+        argv = [llama_run, weights, prompt, *extra]
+        try:
+            return subprocess.run(argv, stdin=subprocess.DEVNULL).returncode
+        except OSError as exc:
+            _err(f"{MSG_PREFIX}: failed to exec llama-run: {exc}")
+            return 1
+
+    if not os.path.isfile(llama_cli):
+        _err(f"{MSG_PREFIX}: no llama.cpp runner found in {bindir} (looked for llama-run, llama-cli)")
+        _err("  the engine (llamacpp-engine -> llama.cpp) is not installed in this environment.")
+        return 1
+
+    # llama-cli (newer llama.cpp, which dropped llama-run): flag-based, and -no-cnv alone never exits,
+    # so we need -st (single-turn) -- but that boots conversation mode, which prints an interactive-UI
+    # banner ("available commands: /read /glob ...") and echoes the prompt as "> <prompt>" before the
+    # answer. We capture stdout and strip that preamble.
+    # `extra` (user's post-`--` flags) go LAST so they win on conflict. Caveat: a flag that re-enables
+    # conversation mode (undoing our -no-cnv/-st) can break the one-shot stdout-stripping below -- a
+    # documented limit of passthrough on this path, not something we guard against.
+    argv = [llama_cli, "-m", weights, "-p", prompt, "-n", "512", "-no-cnv", "-st",
+            "--no-display-prompt", *extra]
+    try:
+        # Capture stdout so we can strip llama-cli's interactive preamble and print only the generated
+        # text (prompts are short + generation is quick, so buffering costs little). stderr (load logs)
+        # passes through untouched; stdin from /dev/null keeps the single turn from blocking.
+        proc = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
+    except OSError as exc:
+        _err(f"{MSG_PREFIX}: failed to exec llama-cli: {exc}")
+        return 1
+    print(_strip_llama_cli_banner(proc.stdout, prompt), end="")
+    return proc.returncode
+
+
+def _chat_llamacpp(prefix: str, weights: str, extra: list[str] | None = None) -> int:
+    """INTERACTIVE llama.cpp chat: hand off with inherited streams so the engine owns the REPL. Prefer
+    ``llama-run`` (older builds), fall back to ``llama-cli -m`` (newer builds, native conversation UI).
+    ``extra`` = user's post-`--` native flags, appended verbatim."""
+    extra = extra or []
+    bindir = os.path.join(prefix, "bin")
+    llama_run = os.path.join(bindir, "llama-run")
+    llama_cli = os.path.join(bindir, "llama-cli")
+    base = [llama_run, weights] if os.path.isfile(llama_run) else [llama_cli, "-m", weights]
+    argv = [*base, *extra]
+    if not os.path.isfile(argv[0]):
+        _err(f"{MSG_PREFIX}: no llama.cpp runner found in {bindir} (looked for llama-run, llama-cli)")
+        _err("  the engine (llamacpp-engine -> llama.cpp) is not installed in this environment.")
+        return 1
+    _err(f"{MSG_PREFIX}: interactive chat (llama.cpp). Ctrl-C or the engine's own exit command to quit.")
+    try:
+        return subprocess.run(argv).returncode
+    except KeyboardInterrupt:
+        return 0
+    except OSError as exc:
+        _err(f"{MSG_PREFIX}: failed to exec {os.path.basename(argv[0])}: {exc}")
+        return 1
+
+
+def _run_mlx(prefix: str, weights: str, prompt: str, extra: list[str] | None = None) -> int:
+    """ONE-SHOT delegate to Apple MLX's ``mlx_lm.generate`` (osx-arm64). ``weights`` is the model DIR
+    (safetensors + tokenizer/config), loaded with ``--model <dir>``. No reimplemented inference --
+    same hand-off shape as llama.cpp. Interactive chat is ``_chat_mlx`` (``mlx_lm.chat``); this path
+    always has a prompt (``_cmd_run`` guards). ``extra`` = user's post-`--` native flags, appended."""
+    bindir = os.path.join(prefix, "bin")
+    mlx_gen = os.path.join(bindir, "mlx_lm.generate")
+    if not os.path.isfile(mlx_gen):
+        _err(f"{MSG_PREFIX}: mlx_lm.generate not found at {mlx_gen}")
+        _err("  the engine (mlx-engine -> mlx-lm) is not installed in this environment (Apple Silicon only).")
+        return 1
+    argv = [mlx_gen, "--model", weights, "--prompt", prompt, *(extra or [])]
+    try:
+        return subprocess.run(argv, stdin=subprocess.DEVNULL).returncode
+    except OSError as exc:
+        _err(f"{MSG_PREFIX}: failed to exec mlx_lm.generate: {exc}")
+        return 1
+
+
+def _chat_mlx(prefix: str, weights: str, extra: list[str] | None = None) -> int:
+    """INTERACTIVE MLX chat: hand off to ``mlx_lm.chat`` (a real REPL) with inherited streams.
+
+    NOT ``mlx_lm.generate --prompt -``: ``-`` is a literal prompt string to mlx_lm (not a stdin
+    sentinel), so that loaded the model then blocked forever awaiting an EOF that never comes on a
+    TTY -- the "hangs with no chat interface" bug (fixed 2026-08-06). mlx_lm has no stdin-prompt
+    convention, so interactive mode needs the dedicated chat REPL."""
+    bindir = os.path.join(prefix, "bin")
+    mlx_chat = os.path.join(bindir, "mlx_lm.chat")
+    if not os.path.isfile(mlx_chat):
+        _err(f"{MSG_PREFIX}: mlx_lm.chat not found at {mlx_chat}")
+        _err("  the engine (mlx-engine -> mlx-lm) is not installed in this environment (Apple Silicon only).")
+        return 1
+    _err(f"{MSG_PREFIX}: interactive chat (MLX). Ctrl-C or the engine's own exit command to quit.")
+    argv = [mlx_chat, "--model", weights, *(extra or [])]
+    try:
+        return subprocess.run(argv).returncode
+    except KeyboardInterrupt:
+        return 0
+    except OSError as exc:
+        _err(f"{MSG_PREFIX}: failed to exec mlx_lm.chat: {exc}")
+        return 1
+
+
+def _run_vllm(prefix: str, weights: str, prompt: str, extra: list[str] | None = None) -> int:
+    """ONE-SHOT delegate to the engine's own vLLM runtime (CUDA box only).
+
+    `weights` is the model DIR (multi-file safetensors + tokenizer/config, like MLX). vLLM ships no
+    one-shot `generate` CLI, so we hand off to a tiny inline driver via the env's own python:
+    `python -c "from vllm import LLM, SamplingParams; ..."`. This is still delegation (vLLM does all
+    inference), not reimplemented inference -- the same shape as the llama.cpp/MLX hand-offs, just
+    that vLLM's one-shot entry point is its Python API rather than a shipped binary. vLLM has no
+    interactive REPL, so `conda model chat` on a vLLM model redirects here / to `serve`; this path
+    always has a prompt (`_cmd_run` guards).
+
+    NOTE: unverifiable on non-CUDA hosts (vLLM is CUDA-only); the argv/driver is asserted by tests,
+    the actual generation runs on a GPU box.
+    """
+    py = os.path.join(prefix, "bin", "python")
+    if not os.path.isfile(py):
+        _err(f"{MSG_PREFIX}: python not found at {py} (the '{prefix}' env is incomplete).")
+        return 1
+    if extra:
+        # This path is an inline `python -c` driver, not a flag-taking CLI, so there is nowhere to
+        # forward native flags. Say so plainly rather than silently dropping them, then generate anyway.
+        _err(f"{MSG_PREFIX}: extra args after -- are ignored for vLLM one-shot (no CLI); "
+             f"use '{MSG_PREFIX} serve' for a tunable vLLM endpoint.")
+    # Inline one-shot driver: load the model DIR, generate once, print only the completion text.
+    driver = (
+        "import sys\n"
+        "from vllm import LLM, SamplingParams\n"
+        "weights, prompt = sys.argv[1], sys.argv[2]\n"
+        "llm = LLM(model=weights)\n"
+        "out = llm.generate([prompt], SamplingParams(max_tokens=512))\n"
+        "print(out[0].outputs[0].text)\n"
+    )
+    argv = [py, "-c", driver, weights, prompt]
+    try:
+        return subprocess.run(argv, stdin=subprocess.DEVNULL).returncode
+    except OSError as exc:
+        _err(f"{MSG_PREFIX}: failed to exec the vLLM driver: {exc}")
+        return 1
+
+
+def _run_whispercpp(prefix: str, weights: str, audio: str, extra: list[str] | None = None) -> int:
+    """ASR (speech->text): hand off to whisper.cpp's own `whisper-cli`. No reimplemented inference.
+
+    `audio` is a path to an AUDIO FILE (wav/mp3/...), supplied via `conda model run <model> --audio`
+    and presence-checked by `_cmd_run`. `weights` is the single ggml model file. We hand off to the
+    engine's own binary WITHOUT editorializing its output: no `-nt` (timestamps are whisper-cli's
+    default) and no `-np`/quiet flags (the model-load / Metal / timing diagnostics on stderr ARE the
+    native `whisper-cli` experience). What the user sees is exactly what running `whisper-cli` directly
+    would produce.
+    whisper.cpp renamed its one-shot binary `main` -> `whisper-cli`; we prefer the new name, fall back
+    to `main`.
+    """
+    bindir = os.path.join(prefix, "bin")
+    whisper = os.path.join(bindir, "whisper-cli")
+    if not os.path.isfile(whisper):
+        legacy = os.path.join(bindir, "main")
+        whisper = legacy if os.path.isfile(legacy) else whisper
+    if not os.path.isfile(whisper):
+        _err(f"{MSG_PREFIX}: whisper-cli not found in {bindir}")
+        _err("  the engine (whispercpp-engine -> whisper.cpp) is not installed in this environment.")
+        return 1
+
+    if not os.path.isfile(audio):
+        _err(f"{MSG_PREFIX}: audio file not found: {audio}")
+        return 1
+
+    argv = [whisper, "-m", weights, "-f", audio, *(extra or [])]  # native flags after `--` (e.g. -t 8)
+    try:
+        return subprocess.run(argv, stdin=subprocess.DEVNULL).returncode
+    except OSError as exc:
+        _err(f"{MSG_PREFIX}: failed to exec whisper-cli: {exc}")
+        return 1
+
+
+def _find_gguf_pair(weights_dir: str) -> tuple[str | None, str | None]:
+    """In a vision model DIR, split the GGUFs into (model, mmproj). The projector is the file whose
+    name contains 'mmproj'; the model is the other .gguf. Returns (model, mmproj), either may be None."""
+    ggufs = sorted(glob.glob(os.path.join(weights_dir, "*.gguf")))
+    mmproj = next((f for f in ggufs if "mmproj" in os.path.basename(f).lower()), None)
+    model = next((f for f in ggufs if f != mmproj), None)
+    return model, mmproj
+
+
+def _run_llamacpp_mtmd(prefix: str, weights: str, image: str, prompt: str = "",
+                       extra: list[str] | None = None) -> int:
+    """VISION (image+text->text): hand off to llama.cpp's OWN multimodal binary `llama-mtmd-cli`.
+
+    Same llama.cpp package/engine as the text path -- just a different shipped binary. `weights` is the
+    model DIR holding two GGUFs: the quantized model + an `mmproj` vision projector (both required to
+    load a vision model). `image` is the image file (supplied via `--image`, presence-guarded by
+    `_cmd_run`); `prompt` is the optional accompanying text (default to a generic 'describe').
+    """
+    bindir = os.path.join(prefix, "bin")
+    mtmd = os.path.join(bindir, "llama-mtmd-cli")
+    if not os.path.isfile(mtmd):
+        _err(f"{MSG_PREFIX}: llama-mtmd-cli not found in {bindir}")
+        _err("  the engine (llamacpp-engine -> llama.cpp) is installed but ships no multimodal binary;")
+        _err("  a newer llama.cpp build is needed for vision (image-text-to-text).")
+        return 1
+
+    model, mmproj = _find_gguf_pair(weights)
+    if not model or not mmproj:
+        _err(f"{MSG_PREFIX}: vision model needs a model .gguf + an mmproj projector .gguf in {weights}")
+        _err(f"  found: model={model!r} mmproj={mmproj!r}")
+        return 1
+    if not os.path.isfile(image):
+        _err(f"{MSG_PREFIX}: image file not found: {image}")
+        return 1
+    prompt = prompt or "Describe this image."
+
+    argv = [mtmd, "-m", model, "--mmproj", mmproj, "--image", image, "-p", prompt, *(extra or [])]
+    try:
+        return subprocess.run(argv, stdin=subprocess.DEVNULL).returncode
+    except OSError as exc:
+        _err(f"{MSG_PREFIX}: failed to exec llama-mtmd-cli: {exc}")
+        return 1
+
+
+def _serve_llamacpp(prefix: str, weights: str, host: str, port: str, api_key: str | None,
+                    extra: list[str] | None = None) -> int:
+    """Hand off to llama.cpp's own OpenAI-compatible server (`llama-server`). No reimplemented server."""
+    llama_server = os.path.join(prefix, "bin", "llama-server")
+    if not os.path.isfile(llama_server):
+        _err(f"{MSG_PREFIX}: llama-server not found at {llama_server}")
+        _err("  the engine (llamacpp-engine -> llama.cpp) is not installed in this environment.")
+        return 1
+    argv = [llama_server, "-m", weights, "--host", host, "--port", port]
+    if api_key:
+        argv += ["--api-key", api_key]
+    argv += extra or []  # verbatim native flags after `--` (e.g. -c 8192, --parallel 4)
+    _err(f"{MSG_PREFIX}: serving on http://{host}:{port}/v1 (OpenAI-compatible; Ctrl-C to stop)")
+    try:
+        return subprocess.run(argv).returncode
+    except KeyboardInterrupt:
+        return 0
+    except OSError as exc:
+        _err(f"{MSG_PREFIX}: failed to exec llama-server: {exc}")
+        return 1
+
+
+def _serve_mlx(prefix: str, weights: str, host: str, port: str, api_key: str | None,
+               extra: list[str] | None = None) -> int:
+    """Hand off to Apple MLX's own OpenAI-compatible server (`mlx_lm.server`, osx-arm64)."""
+    mlx_server = os.path.join(prefix, "bin", "mlx_lm.server")
+    if not os.path.isfile(mlx_server):
+        _err(f"{MSG_PREFIX}: mlx_lm.server not found at {mlx_server}")
+        _err("  the engine (mlx-engine -> mlx-lm) is not installed in this environment (Apple Silicon only).")
+        return 1
+    if api_key:
+        # mlx_lm.server has no auth flag; refuse rather than silently serve an unauthenticated endpoint.
+        _err(f"{MSG_PREFIX}: --api-key is not supported by the MLX server (mlx_lm.server has no auth flag).")
+        return 1
+    argv = [mlx_server, "--model", weights, "--host", host, "--port", port]
+    argv += extra or []  # verbatim native flags after `--`
+    _err(f"{MSG_PREFIX}: serving on http://{host}:{port}/v1 (OpenAI-compatible; Ctrl-C to stop)")
+    try:
+        return subprocess.run(argv).returncode
+    except KeyboardInterrupt:
+        return 0
+    except OSError as exc:
+        _err(f"{MSG_PREFIX}: failed to exec mlx_lm.server: {exc}")
+        return 1
+
+
+def _serve_vllm(prefix: str, weights: str, host: str, port: str, api_key: str | None,
+                extra: list[str] | None = None) -> int:
+    """Hand off to vLLM's own OpenAI-compatible server (`vllm serve`, CUDA box only). No reimplemented
+    server. `weights` is the model DIR. `vllm serve <model> --host --port [--api-key]` is vLLM's
+    canonical serving entry point; --api-key is natively supported (unlike the MLX server)."""
+    vllm = os.path.join(prefix, "bin", "vllm")
+    if not os.path.isfile(vllm):
+        _err(f"{MSG_PREFIX}: vllm not found at {vllm}")
+        _err("  the engine (vllm-engine -> vllm) is not installed in this environment")
+        _err("  (vLLM's GPU build is available on linux-64 with CUDA; refused on other platforms).")
+        return 1
+    argv = [vllm, "serve", weights, "--host", host, "--port", port]
+    if api_key:
+        argv += ["--api-key", api_key]
+    argv += extra or []  # verbatim native flags after `--` (e.g. --max-model-len, --tensor-parallel-size)
+    _err(f"{MSG_PREFIX}: serving on http://{host}:{port}/v1 (OpenAI-compatible; Ctrl-C to stop)")
+    try:
+        return subprocess.run(argv).returncode
+    except KeyboardInterrupt:
+        return 0
+    except OSError as exc:
+        _err(f"{MSG_PREFIX}: failed to exec vllm serve: {exc}")
+        return 1
+
+
+# Engine -> run handler for TEXT GENERATION. onnx is intentionally absent (solve/gate-only in this
+# POC -- no bundled ONNX generate CLI); adding one is a localized change: a new handler + one line.
+# For text-gen the pointer's `engine` field drives dispatch (three engines, one task); non-text tasks
+# dispatch on `task` below. vLLM's run path is one-shot only and CUDA-box only (its GPU runtime is
+# linux-64 + CUDA), so it hands off to a tiny inline `from vllm import LLM` driver via the env python.
+_ENGINE_RUNNERS = {
+    "llamacpp-engine": _run_llamacpp,
+    "mlx-engine": _run_mlx,
+    "vllm-engine": _run_vllm,
+}
+
+# Task -> run handler for NON-TEXT modalities. The pointer's `task` field selects the I/O shape:
+# speech-to-text takes an audio file (whisper.cpp); image-text-to-text takes an image + prompt on the
+# SAME llama.cpp engine (its `llama-mtmd-cli` binary). text-to-speech (llama-tts, file-out) is the
+# next slot -- a handler + one line here -- once a TTS model is pinned in the roster. This is what
+# makes the run verb modality-general: text-gen keys on engine, everything else keys on task.
+_TASK_RUNNERS = {
+    "speech-to-text": _run_whispercpp,
+    "image-text-to-text": _run_llamacpp_mtmd,
+}
+
+# Engine -> INTERACTIVE chat handler (`conda model chat`). Only the text engines with a native REPL
+# appear: llama.cpp (llama-run/llama-cli) and MLX (mlx_lm.chat). vLLM has no REPL (its interactive
+# story is the OpenAI-compatible `serve` endpoint), and the non-text tasks (ASR, vision) are one-shot
+# file transforms -- both get an honest redirect from `_cmd_chat` rather than a table entry.
+_ENGINE_CHAT = {
+    "llamacpp-engine": _chat_llamacpp,
+    "mlx-engine": _chat_mlx,
+}
+
+# Engine -> serve handler (OpenAI-compatible HTTP endpoint). TEXT GENERATION ONLY, on purpose: an
+# OpenAI-compatible chat endpoint is a text-gen contract, and the non-text runners (whisper.cpp ASR,
+# llama.cpp vision) are one-shot file transforms with no standard streaming-server analogue here. So
+# serve stays keyed on `engine` (llama.cpp, MLX, vLLM) and the non-text tasks are DELIBERATELY absent
+# -- `conda model serve <whisper|vision model>` hits the honest "no serve path in this POC" message,
+# like onnx, rather than a crash. (whisper.cpp does ship whisper-server; wiring an ASR HTTP endpoint
+# is a future slot, not a gap.)
+_ENGINE_SERVERS = {
+    "llamacpp-engine": _serve_llamacpp,
+    "mlx-engine": _serve_mlx,
+    "vllm-engine": _serve_vllm,
+}
+
+
+def _run_handler_for(ptr: dict):
+    """Resolve the pointer to a run handler, or None if this model is solve/gate-only here.
+
+    Text generation has three engines (llama.cpp, MLX, vLLM) for one task, so it dispatches on
+    `engine`; every other modality dispatches on `task`. Keeping both tables behind one resolver means
+    `_weights_status` and `_cmd_run` agree on exactly what is runnable."""
+    task = ptr.get("task", "text-generation")
+    if task == "text-generation":
+        return _ENGINE_RUNNERS.get(ptr.get("engine", ""))
+    return _TASK_RUNNERS.get(task)
