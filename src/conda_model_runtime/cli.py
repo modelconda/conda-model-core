@@ -1,8 +1,8 @@
-"""``conda-model-run`` -- the pixi-side (activation-independent) run/chat/serve verb.
+"""``conda-model`` -- the pixi-side (activation-independent) run/chat/serve verb.
 
 conda users get ``conda model run|chat|serve`` from the plugin. pixi runs no conda plugin, so this
-``$PREFIX/bin/conda-model-run`` script is the equivalent entry point under pixi. It mirrors the plugin
-verb-for-verb so a ``pixi.toml`` task alias (``model = "conda-model-run"``) reads exactly like the
+``$PREFIX/bin/conda-model`` script is the equivalent entry point under pixi. It mirrors the plugin
+verb-for-verb so a ``pixi.toml`` task alias (``model = "conda-model"``) reads exactly like the
 conda side::
 
     pixi run model run   <model> "prompt"     # one-shot inference
@@ -12,7 +12,7 @@ conda side::
 
 Mechanism, shared with the plugin so it cannot drift:
 
-  1. derive the env PREFIX from this script's OWN location (``<prefix>/bin/conda-model-run``) -- NOT
+  1. derive the env PREFIX from this script's OWN location (``<prefix>/bin/conda-model``) -- NOT
      from PATH or CONDA_PREFIX, so it works whether or not any env is "activated" (pixi does not
      activate in the conda sense; the wrapper passes the resolved prefix via ``CONDA_MODEL_PREFIX``);
   2. read the model's per-env ``conda-model.json`` pointer (laid down as package content);
@@ -40,7 +40,7 @@ import sys
 from . import dispatch, ensure
 
 # Diagnostics from the shared handlers should name the verb the pixi user typed.
-dispatch.MSG_PREFIX = "conda-model-run"
+dispatch.MSG_PREFIX = "conda-model"
 
 
 def _err(msg: str) -> None:
@@ -48,7 +48,7 @@ def _err(msg: str) -> None:
 
 
 def _self_prefix() -> str:
-    """The env prefix. The ``conda-model-run`` wrapper resolves it from its own ``<prefix>/bin/``
+    """The env prefix. The ``conda-model`` wrapper resolves it from its own ``<prefix>/bin/``
     location and passes it via ``CONDA_MODEL_PREFIX`` -- authoritative, and necessary because under
     ``python -m`` ``sys.argv[0]`` is the module file (inside site-packages), NOT the bin script, so
     walking up from argv would land in ``site-packages``. Fall back to the argv walk for a direct
@@ -69,7 +69,7 @@ def _load_pointer(prefix: str, model: str) -> tuple[str, dict] | None:
     base = os.path.join(prefix, "share", "conda-model")
     ptr_path = os.path.join(base, model, "conda-model.json")
     if not os.path.isfile(ptr_path):
-        _err(f"conda-model-run: no installed model named '{model}' in {prefix}")
+        _err(f"conda-model: no installed model named '{model}' in {prefix}")
         installed = sorted(
             os.path.basename(os.path.dirname(p))
             for p in glob.glob(os.path.join(base, "*", "conda-model.json"))
@@ -83,7 +83,7 @@ def _load_pointer(prefix: str, model: str) -> tuple[str, dict] | None:
         with open(ptr_path) as fh:
             return ptr_path, json.load(fh)
     except (OSError, ValueError) as exc:
-        _err(f"conda-model-run: could not read pointer {ptr_path} ({exc})")
+        _err(f"conda-model: could not read pointer {ptr_path} ({exc})")
         return None
 
 
@@ -92,7 +92,7 @@ def _ensure_present(ptr_path: str, prefix: str, model: str) -> str | None:
     resolved absolute path, or None (after an error) if they could not be made present."""
     weights = ensure.ensure_weights(ptr_path, prefix)
     if not weights or not (os.path.isfile(weights) or os.path.isdir(weights)):
-        _err(f"conda-model-run: weights for '{model}' are not present:")
+        _err(f"conda-model: weights for '{model}' are not present:")
         _err(f"  {weights}")
         _err("  (offline? the pointer is valid but the weights could not be fetched -- re-run online.)")
         return None
@@ -112,18 +112,18 @@ def _cmd_run(prefix: str, model: str, prompt: str, extra: list[str]) -> int:
     handler = dispatch._run_handler_for(pointer)
     if handler is None:
         engine = pointer.get("engine", "")
-        _err(f"conda-model-run: '{model}' ({task} on '{engine}') is not wired for this CLI.")
+        _err(f"conda-model: '{model}' ({task} on '{engine}') is not wired for this CLI.")
         _err("  This pixi-side runner covers text-generation (llama.cpp, MLX, vLLM). For ASR/vision")
         _err("  file inputs or introspection use the conda-model plugin's `conda model` verb.")
         return 1
     if task != "text-generation":
-        _err(f"conda-model-run: '{model}' is a {task} model -- its file input (--image/--audio) is")
+        _err(f"conda-model: '{model}' is a {task} model -- its file input (--image/--audio) is")
         _err("  wired only in the conda plugin. Use `conda model run` for this model under conda.")
         return 1
     if not prompt:
-        _err(f"conda-model-run: '{model}' needs a prompt (run is one-shot).")
-        _err(f"  text:   conda-model-run run  {model} \"your prompt\"")
-        _err(f"  chat:   conda-model-run chat {model}          (interactive session)")
+        _err(f"conda-model: '{model}' needs a prompt (run is one-shot).")
+        _err(f"  text:   conda-model run  {model} \"your prompt\"")
+        _err(f"  chat:   conda-model chat {model}          (interactive session)")
         return 2
 
     weights = _ensure_present(ptr_path, prefix, model)
@@ -143,13 +143,13 @@ def _cmd_chat(prefix: str, model: str, extra: list[str]) -> int:
     task = pointer.get("task", "text-generation")
     engine = pointer.get("engine", "")
     if task != "text-generation":
-        _err(f"conda-model-run: '{model}' is a {task} model -- there's no chat mode; use `run`.")
+        _err(f"conda-model: '{model}' is a {task} model -- there's no chat mode; use `run`.")
         return 2
     handler = dispatch._ENGINE_CHAT.get(engine)
     if handler is None:
-        _err(f"conda-model-run: the '{engine}' engine has no interactive REPL.")
-        _err(f"  one-shot:  conda-model-run run   {model} \"your prompt\"")
-        _err(f"  endpoint:  conda-model-run serve {model}")
+        _err(f"conda-model: the '{engine}' engine has no interactive REPL.")
+        _err(f"  one-shot:  conda-model run   {model} \"your prompt\"")
+        _err(f"  endpoint:  conda-model serve {model}")
         return 2
 
     weights = _ensure_present(ptr_path, prefix, model)
@@ -169,7 +169,7 @@ def _cmd_serve(prefix: str, model: str, host: str, port: str, api_key: str | Non
     engine = pointer.get("engine", "")
     handler = dispatch._ENGINE_SERVERS.get(engine)
     if handler is None:
-        _err(f"conda-model-run: '{model}' uses the '{engine}' engine, which has no serve path here.")
+        _err(f"conda-model: '{model}' uses the '{engine}' engine, which has no serve path here.")
         _err("  Serving is wired for llama.cpp (all platforms), MLX (Apple Silicon), and vLLM (CUDA).")
         return 1
 
@@ -189,11 +189,11 @@ def _split_passthrough(argv: list[str]) -> tuple[list[str], list[str]]:
 
 
 _USAGE = (
-    "usage: conda-model-run <verb> ...  (verbs: run, chat, serve, gc)\n"
-    "  conda-model-run run   <model> \"prompt\" [-- native-engine-flags]\n"
-    "  conda-model-run chat  <model>          [-- native-engine-flags]\n"
-    "  conda-model-run serve <model> [--host H] [--port P] [--api-key K] [-- flags]\n"
-    "  conda-model-run gc [prefix]            (reclaim unreferenced cached weights)"
+    "usage: conda-model <verb> ...  (verbs: run, chat, serve, gc)\n"
+    "  conda-model run   <model> \"prompt\" [-- native-engine-flags]\n"
+    "  conda-model chat  <model>          [-- native-engine-flags]\n"
+    "  conda-model serve <model> [--host H] [--port P] [--api-key K] [-- flags]\n"
+    "  conda-model gc [prefix]            (reclaim unreferenced cached weights)"
 )
 
 
@@ -224,7 +224,7 @@ def main(argv: list[str] | None = None) -> int:
 
     verb = argv[0]
 
-    # `conda-model-run gc [prefix]` -> manual cache reclaim (pixi has no uninstall hook).
+    # `conda-model gc [prefix]` -> manual cache reclaim (pixi has no uninstall hook).
     # Resolve the prefix HERE (via CONDA_MODEL_PREFIX / the bin-adjacent walk) rather than letting
     # gc re-derive it: gc's module-relative walk lands in `<prefix>/lib` under the deep
     # lib/pythonX.Y/site-packages layout, one level short of the env root, so it would reap nothing.
@@ -233,7 +233,7 @@ def main(argv: list[str] | None = None) -> int:
         return gc._main(argv[1:] or [_self_prefix()])
 
     if verb not in ("run", "chat", "serve"):
-        _err(f"conda-model-run: unknown verb {verb!r}")
+        _err(f"conda-model: unknown verb {verb!r}")
         _err(_USAGE)
         return 2
 
@@ -243,12 +243,12 @@ def main(argv: list[str] | None = None) -> int:
     if verb == "serve":
         model, opts = _parse_serve_opts(before)
         if not model:
-            _err("usage: conda-model-run serve <model> [--host H] [--port P] [--api-key K]")
+            _err("usage: conda-model serve <model> [--host H] [--port P] [--api-key K]")
             return 2
         return _cmd_serve(prefix, model, opts["host"], opts["port"], opts["api_key"], extra)
 
     if not before:
-        _err(f"usage: conda-model-run {verb} <model> ...")
+        _err(f"usage: conda-model {verb} <model> ...")
         return 2
     model = before[0]
 

@@ -2,7 +2,7 @@
 
 The model package ships a declarative ``conda-model.json`` pointer as BUILD CONTENT (conda and pixi
 both lay it down on link, with no hook). It names the weight files it wants, but ships none of them.
-``ensure_weights`` is called on the RUN path (``conda model run`` on the conda side, ``conda-model-run``
+``ensure_weights`` is called on the RUN path (``conda model run`` on the conda side, ``conda-model``
 on the pixi side, ``doc-summarizer`` for the app) to materialize those weights the first time they are
 needed.
 

@@ -17,7 +17,7 @@ metadata.
   * fetch.py   -- streaming, sha-verified, atomic download into the cache (single source of truth)
   * ensure.py  -- ensure_weights(pointer): idempotent, check-first, lazy materialization on RUN
   * gc.py      -- manual cache reclaim for managers that run no uninstall hook (e.g. pixi)
-  * cli.py     -- ``conda-model-run``: the pixi-side run verb ($PREFIX/bin resolver)
+  * cli.py     -- ``conda-model``: the pixi-side run verb ($PREFIX/bin resolver)
 """
 
 from __future__ import annotations

@@ -15,7 +15,7 @@ dependencies = []
 # The pixi-side run verb. The hand-assembled channel package (build_channel.build_runtime_pkg) ships
 # this as a plain bin/ script rather than a generated console-script, so it needs no entry-point
 # wrapper generation under pixi; this declaration is for the conda-build/pip product recipe path.
-conda-model-run = "conda_model_runtime.cli:main"
+conda-model = "conda_model_runtime.cli:main"
 
 [tool.setuptools]
 packages = ["conda_model_runtime"]
