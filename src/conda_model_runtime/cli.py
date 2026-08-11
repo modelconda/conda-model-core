@@ -5,6 +5,7 @@ conda users get ``conda model run|chat|serve`` from the plugin. pixi runs no con
 verb-for-verb so a ``pixi.toml`` task alias (``model = "conda-model"``) reads exactly like the
 conda side::
 
+    pixi run model fetch [model ...]           # prefetch weights now (CI); no args = all installed
     pixi run model run   <model> "prompt"     # one-shot inference
     pixi run model chat  <model>               # interactive REPL
     pixi run model serve <model>               # OpenAI-compatible HTTP endpoint
@@ -99,6 +100,47 @@ def _ensure_present(ptr_path: str, prefix: str, model: str) -> str | None:
     return weights
 
 
+def _installed_models(prefix: str) -> list[str]:
+    """Every installed model id (the on-disk dir name under share/conda-model), sorted."""
+    base = os.path.join(prefix, "share", "conda-model")
+    return sorted(
+        os.path.basename(os.path.dirname(p))
+        for p in glob.glob(os.path.join(base, "*", "conda-model.json"))
+    )
+
+
+def _cmd_fetch(prefix: str, models: list[str]) -> int:
+    """Prefetch weights WITHOUT running -- the CI / warm-the-cache verb (fetch now, run later).
+
+    ``run``/``chat``/``serve`` materialize lazily on first use, which is wrong for CI: it puts a
+    multi-GB download on the critical path of the first request and hides a broken/offline fetch until
+    then. ``fetch`` moves that download into an explicit, cache-able build step. With no model args it
+    prefetches every installed model. Returns non-zero if ANY named/installed model's weights could not
+    be made present, so a CI step fails loudly rather than deferring the failure to run time."""
+    targets = models or _installed_models(prefix)
+    if not targets:
+        _err(f"conda-model: no models installed in {prefix}")
+        _err("  install one first, e.g.:  pixi add qwen2.5-0.5b-gguf")
+        return 0
+    failed = 0
+    for model in targets:
+        loaded = _load_pointer(prefix, model)
+        if loaded is None:
+            failed += 1
+            continue
+        ptr_path, pointer = loaded
+        if not (pointer.get("files") or []):
+            print(f"conda-model: {model} is gate/solve-only — no weights to fetch")
+            continue
+        weights = ensure.ensure_weights(ptr_path, prefix)
+        if weights and (os.path.isfile(weights) or os.path.isdir(weights)):
+            print(f"conda-model: {model} weights present — {weights}")
+        else:
+            _err(f"conda-model: {model} weights could not be fetched (offline? re-run online)")
+            failed += 1
+    return 1 if failed else 0
+
+
 def _cmd_run(prefix: str, model: str, prompt: str, extra: list[str]) -> int:
     """ONE-SHOT run, dispatching on the pointer's engine/task (text-gen, ASR, vision) via the shared
     tables. This CLI takes prompt text positionally; --image/--audio inputs stay on the conda plugin
@@ -189,7 +231,8 @@ def _split_passthrough(argv: list[str]) -> tuple[list[str], list[str]]:
 
 
 _USAGE = (
-    "usage: conda-model <verb> ...  (verbs: run, chat, serve, gc)\n"
+    "usage: conda-model <verb> ...  (verbs: fetch, run, chat, serve, gc)\n"
+    "  conda-model fetch [model ...]      prefetch weights now (CI); no args = all installed\n"
     "  conda-model run   <model> \"prompt\" [-- native-engine-flags]\n"
     "  conda-model chat  <model>          [-- native-engine-flags]\n"
     "  conda-model serve <model> [--host H] [--port P] [--api-key K] [-- flags]\n"
@@ -231,6 +274,11 @@ def main(argv: list[str] | None = None) -> int:
     if verb == "gc":
         from . import gc
         return gc._main(argv[1:] or [_self_prefix()])
+
+    # `conda-model fetch [model ...]` -> prefetch weights now (CI), no exec. No `--` passthrough: it
+    # runs no engine binary, so every arg is a model id.
+    if verb == "fetch":
+        return _cmd_fetch(_self_prefix(), argv[1:])
 
     if verb not in ("run", "chat", "serve"):
         _err(f"conda-model: unknown verb {verb!r}")
