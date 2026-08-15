@@ -1,44 +1,106 @@
 """Manual reclaim of unreferenced weights -- for managers with no uninstall hook.
 
-Under conda, the plugin's ``conda_post_commands`` GC runs this sweep automatically after
-``conda remove``, and the model's PRE_UNLINK has already ``rm -rf``'d the env's weight dir, so the
-cache blob's link count has fallen to 1 by the time we sweep (see plugin/conda_model_plugin/gc.py).
+Under conda, the model's pre-unlink script removes its tracked pointer and reaps runtime-owned files
+from the environment. The plugin's ``conda_post_commands`` hook runs the full sweep after ``conda
+remove``.
 
-pixi runs neither the pre-unlink nor any post-command, and it is NOT true that "pixi deletes the env
-dir" on a per-package remove: ``pixi remove <model>`` deletes only the content pixi TRACKED -- the
-``conda-model.json`` pointer that shipped as package data -- and leaves behind the weight file that
-``ensure_weights`` HARDLINKED in at runtime (pixi never tracked it). That orphan keeps the cache
-blob at ``st_nlink == 2``, so a cache-only sweep would reclaim nothing. This module therefore does
-TWO passes:
+pixi runs neither hook. ``pixi remove <model>`` deletes the tracked ``conda-model.json`` pointer but
+leaves behind files materialized by the runtime. This module therefore does two passes:
 
-  1. reap ORPHANED env weights -- a ``share/conda-model/<id>/`` dir whose pointer is gone but whose
-     weight files remain (the tell-tale of a pixi remove) -- dropping the blob's link count;
+  1. reap orphaned environment weights whose pointer is gone and whose hardlink or ownership receipt
+     proves the runtime created them
   2. sweep the shared cache for blobs that are now unreferenced (``st_nlink <= 1``).
 
     python -m conda_model_runtime.gc            # reap+sweep for THIS env's root
     python -m conda_model_runtime.gc <prefix>   # reap+sweep for another env's root
 
-invokable as a pixi task. ``st_nlink`` is the refcount (cache entry + one per linking env), so a
-count of 1 after the reap means only the cache itself points at the blob and it is safe to delete.
+It is invokable as a pixi task. ``st_nlink`` remains the refcount for same-filesystem hardlinks.
+Per-file receipts cover the copy fallback when the cache is on another filesystem.
 """
 
 from __future__ import annotations
 
+import json
 import os
-import shutil
+import re
+import stat
 import sys
 
 from . import paths
+from .ensure import (
+    OWNERSHIP_RECEIPT_PREFIX,
+    load_pointer,
+    ownership_receipt_path,
+    validate_path_component,
+)
+from .fetch import file_matches
+
+_CACHE_ENTRY = re.compile(r"[0-9a-f]{64}(?:\.[^/\\]+)?")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+_OWNERSHIP_RECEIPT = re.compile(
+    rf"{re.escape(OWNERSHIP_RECEIPT_PREFIX)}[0-9a-f]{{64}}\.json"
+)
+
+
+def _load_ownership_receipt(path: str) -> dict | None:
+    """Read one small regular ownership receipt without following a replacement link."""
+    try:
+        before = os.lstat(path)
+        if not stat.S_ISREG(before.st_mode) or before.st_size > 4096:
+            return None
+        with open(path, encoding="utf-8") as fh:
+            opened = os.fstat(fh.fileno())
+            if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
+                return None
+            receipt = json.load(fh)
+    except (OSError, UnicodeError, json.JSONDecodeError, RecursionError):
+        return None
+    if (
+        not isinstance(receipt, dict)
+        or type(receipt.get("schema_version")) is not int
+        or receipt["schema_version"] != 1
+    ):
+        return None
+    try:
+        filename = validate_path_component(receipt.get("filename"), "filename")
+    except ValueError:
+        return None
+    digest = receipt.get("sha256")
+    size = receipt.get("size_bytes")
+    if not isinstance(digest, str) or not _SHA256.fullmatch(digest):
+        return None
+    if type(size) is not int or size <= 0:
+        return None
+    if ownership_receipt_path(os.path.dirname(path), filename) != path:
+        return None
+    return receipt
 
 
 def reap_orphaned_env_weights(prefix: str) -> list[str]:
-    """Remove env weight dirs left orphaned by a manager that dropped the pointer but not the weights.
+    """Remove orphan files proved to have been created by the runtime.
 
     Scans ``<prefix>/share/conda-model/*``. A model dir that still holds a ``conda-model.json`` is a
-    live install -- left untouched. A dir with NO pointer but with other files is the residue of a
-    ``pixi remove`` (pixi deleted the tracked pointer; the runtime-created weight hardlink lingers):
-    reap it whole so the cache blob's link count can fall. Returns the dirs removed.
+    live install and is left untouched. In a pointerless directory, receipts authenticate copied
+    files and cache inode matches authenticate hardlinks. Unknown files keep the directory in place.
+    Returns the directories removed after their runtime-owned files were reaped.
     """
+    cache = paths.cache_dir(prefix)
+    cache_inodes: set[tuple[int, int]] = set()
+    if paths.cache_is_owned_path(cache):
+        try:
+            cache_entries = os.listdir(cache)
+        except FileNotFoundError:
+            cache_entries = []
+        for name in cache_entries:
+            if not _CACHE_ENTRY.fullmatch(name):
+                continue
+            try:
+                entry = os.lstat(os.path.join(cache, name))
+            except OSError:
+                continue
+            if stat.S_ISREG(entry.st_mode):
+                cache_inodes.add((entry.st_dev, entry.st_ino))
+
     base = os.path.join(prefix, "share", "conda-model")
     removed: list[str] = []
     try:
@@ -47,66 +109,166 @@ def reap_orphaned_env_weights(prefix: str) -> list[str]:
         return removed
     for name in entries:
         model_dir = os.path.join(base, name)
-        if not os.path.isdir(model_dir):
-            continue
-        if os.path.isfile(os.path.join(model_dir, "conda-model.json")):
-            continue  # live install (pointer present) -- do not touch
         try:
-            shutil.rmtree(
-                model_dir
-            )  # orphaned weight residue -> drop the env's hardlink(s)
+            model_entry = os.lstat(model_dir)
+        except OSError:
+            continue
+        if not stat.S_ISDIR(model_entry.st_mode):
+            continue
+        pointer = os.path.join(model_dir, "conda-model.json")
+        if os.path.lexists(pointer):
+            continue
+        try:
+            filenames = os.listdir(model_dir)
+        except OSError:
+            continue
+        for filename in filenames:
+            if not _OWNERSHIP_RECEIPT.fullmatch(filename):
+                continue
+            receipt_path = os.path.join(model_dir, filename)
+            receipt = _load_ownership_receipt(receipt_path)
+            if receipt is None:
+                continue
+            owned_path = os.path.join(model_dir, receipt["filename"])
+            try:
+                if file_matches(
+                    owned_path, receipt["sha256"], receipt["size_bytes"]
+                ) and not os.path.lexists(pointer):
+                    os.remove(owned_path)
+                    os.remove(receipt_path)
+            except OSError:
+                continue
+        for filename in filenames:
+            path = os.path.join(model_dir, filename)
+            try:
+                entry = os.lstat(path)
+                if (
+                    not os.path.lexists(pointer)
+                    and stat.S_ISREG(entry.st_mode)
+                    and (entry.st_dev, entry.st_ino) in cache_inodes
+                ):
+                    os.remove(path)
+            except OSError:
+                continue
+        try:
+            os.rmdir(model_dir)
             removed.append(model_dir)
         except OSError:
-            continue  # permission / race -> a later sweep catches it
+            continue
     return removed
 
 
-def sweep(prefix: str) -> list[str]:
-    """Reap orphaned env weights, then delete now-unreferenced cache blobs (link count <= 1).
+def _live_cache_entries(prefix: str) -> set[str]:
+    """Return cache filenames declared by live pointers sharing this cache root."""
+    root = paths.root_prefix(os.path.abspath(prefix))
+    prefixes = {os.path.abspath(prefix), root}
+    envs_dir = os.path.join(root, "envs")
+    try:
+        with os.scandir(envs_dir) as entries:
+            prefixes.update(
+                entry.path for entry in entries if entry.is_dir(follow_symlinks=False)
+            )
+    except FileNotFoundError:
+        pass
 
-    ``prefix`` is any install prefix under the root whose cache should be swept (see paths.cache_dir).
-    Returns the reclaimed cache-blob paths. Reaping orphaned env dirs FIRST is what makes this work
-    under pixi, where the blob would otherwise stay pinned by a leftover env hardlink.
-    """
-    reap_orphaned_env_weights(prefix)
-    cache = paths.cache_dir(prefix)
+    protected: set[str] = set()
+    for candidate in prefixes:
+        model_root = os.path.join(candidate, "share", "conda-model")
+        try:
+            with os.scandir(model_root) as models:
+                pointer_paths = []
+                for model in models:
+                    if not model.is_dir(follow_symlinks=False):
+                        continue
+                    pointer_path = os.path.join(model.path, "conda-model.json")
+                    try:
+                        os.lstat(pointer_path)
+                    except FileNotFoundError:
+                        continue
+                    pointer_paths.append(pointer_path)
+        except FileNotFoundError:
+            continue
+        for pointer_path in pointer_paths:
+            try:
+                pointer = load_pointer(pointer_path)
+            except ValueError:
+                continue
+            for file in pointer["files"]:
+                protected.add(
+                    os.path.basename(
+                        paths.cached_path(
+                            file["source_sha256"], prefix, file["filename"]
+                        )
+                    )
+                )
+    return protected
+
+
+def sweep_cache(cache: str, protected: set[str] | None = None) -> list[str]:
+    """Delete unreferenced blobs only from a cache marked as runtime-owned."""
     reclaimed: list[str] = []
+    protected = protected or set()
+    if not paths.cache_is_owned_path(cache):
+        return reclaimed
     try:
         entries = os.listdir(cache)
     except FileNotFoundError:
         return reclaimed
     for name in entries:
-        if ".partial" in name:
-            continue  # in-flight temp file, not a completed cache blob
+        if not _CACHE_ENTRY.fullmatch(name) or name in protected:
+            continue
         path = os.path.join(cache, name)
-        if not os.path.isfile(path):
-            continue  # ignore stray dirs
         try:
-            if os.stat(path).st_nlink <= 1:
+            entry = os.lstat(path)
+            if stat.S_ISREG(entry.st_mode) and entry.st_nlink <= 1:
                 os.remove(path)
                 reclaimed.append(path)
         except OSError:
-            continue  # racing installs / permission issues -> a later sweep catches it
+            continue
     return reclaimed
 
 
-def _self_prefix() -> str:
-    """Derive an install prefix from this module's own location (``<prefix>/lib/.../conda_model_runtime``).
+def sweep(prefix: str) -> list[str]:
+    """Reap orphaned env weights, then delete unreferenced owned cache blobs.
 
-    Used when no prefix is given on the command line: the module lives inside the env whose cache the
-    caller most likely means to sweep.
+    ``prefix`` is any install prefix under the root whose cache should be swept (see paths.cache_dir).
+    Returns the reclaimed cache-blob paths. Reaping orphaned env dirs FIRST is what makes this work
+    under pixi, where the blob would otherwise stay pinned by a leftover env hardlink.
     """
-    here = os.path.abspath(__file__)
-    # .../<prefix>/lib/pythonX.Y/site-packages/conda_model_runtime/gc.py -> climb to <prefix>
-    d = os.path.dirname(here)  # conda_model_runtime
-    for _ in range(4):  # site-packages, pythonX.Y, lib, <prefix>
-        d = os.path.dirname(d)
-    return d
+    cache = paths.cache_dir(prefix)
+    reap_orphaned_env_weights(prefix)
+    if os.environ.get("CONDA_MODEL_CACHE"):
+        return []
+    try:
+        protected = _live_cache_entries(prefix)
+    except OSError:
+        return []
+    return sweep_cache(cache, protected)
+
+
+def _self_prefix() -> str:
+    """Return the prefix of the interpreter running the GC command."""
+    return sys.prefix
 
 
 def _main(argv: list[str]) -> int:
+    env_only = bool(argv and argv[0] == "--env-only")
+    if env_only:
+        if len(argv) > 2:
+            print("usage: conda-model gc [--env-only] [prefix]", file=sys.stderr)
+            return 2
+        prefix = argv[1] if len(argv) == 2 else _self_prefix()
+        reap_orphaned_env_weights(prefix)
+        return 0
+    if len(argv) > 1:
+        print("usage: conda-model gc [--env-only] [prefix]", file=sys.stderr)
+        return 2
     prefix = argv[0] if argv else _self_prefix()
+    cache = paths.cache_dir(prefix)
     reclaimed = sweep(prefix)
+    if os.path.lexists(cache) and not paths.cache_is_owned_path(cache):
+        print(f"conda-model: refusing to clean unowned cache {cache}", file=sys.stderr)
+        return 1
     for path in reclaimed:
         print(f"conda-model: reclaimed unreferenced cached weights {path}")
     if not reclaimed:

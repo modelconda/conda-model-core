@@ -16,6 +16,7 @@ metadata.
   * paths.py   -- conda-free cache/root resolution (derive the shared cache from any install prefix)
   * fetch.py   -- streaming, sha-verified, atomic download into the cache (single source of truth)
   * ensure.py  -- ensure_weights(pointer): idempotent, check-first, lazy materialization on RUN
+  * exceptions.py -- public pointer and materialization errors
   * gc.py      -- manual cache reclaim for managers that run no uninstall hook (e.g. pixi)
   * cli.py     -- ``conda-model``: the pixi-side run verb ($PREFIX/bin resolver)
 """

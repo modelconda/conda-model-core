@@ -12,15 +12,75 @@ Stdlib ``urllib`` only -- no third-party dependency, so this package stays insta
 from __future__ import annotations
 
 import hashlib
+import http.client
 import os
+import re
+import stat
 import sys
+import tempfile
 import time
+import urllib.error
 import urllib.request
 
 from . import paths
+from .exceptions import ModelMaterializationError
 
 _MB = 1024 * 1024
 _GB = 1024 * _MB
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+
+
+def file_matches(path: str, sha256: str, size_bytes: int) -> bool:
+    """Whether a regular non-symlink file has the declared size and digest."""
+    if not _SHA256.fullmatch(sha256) or type(size_bytes) is not int or size_bytes <= 0:
+        return False
+    try:
+        before = os.lstat(path)
+        if not stat.S_ISREG(before.st_mode) or before.st_size != size_bytes:
+            return False
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags)
+        with os.fdopen(fd, "rb") as fh:
+            opened = os.fstat(fh.fileno())
+            if (
+                not stat.S_ISREG(opened.st_mode)
+                or opened.st_size != size_bytes
+                or (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino)
+            ):
+                return False
+            digest = hashlib.sha256()
+            while chunk := fh.read(1024 * 1024):
+                digest.update(chunk)
+            after = os.fstat(fh.fileno())
+        final = os.lstat(path)
+        opened_state = (
+            opened.st_size,
+            opened.st_mtime_ns,
+            opened.st_ctime_ns,
+            opened.st_dev,
+            opened.st_ino,
+        )
+        after_state = (
+            after.st_size,
+            after.st_mtime_ns,
+            after.st_ctime_ns,
+            after.st_dev,
+            after.st_ino,
+        )
+        final_state = (
+            final.st_size,
+            final.st_mtime_ns,
+            final.st_ctime_ns,
+            final.st_dev,
+            final.st_ino,
+        )
+        return (
+            opened_state == after_state == final_state
+            and stat.S_ISREG(final.st_mode)
+            and digest.hexdigest() == sha256
+        )
+    except OSError:
+        return False
 
 
 def _fmt_size(n: float) -> str:
@@ -63,63 +123,91 @@ def _render_bar(done: int, total: int, elapsed: float = 0.0, width: int = 28) ->
 
 def download_to_cache(
     url: str, sha256: str, size_bytes: int, prefix: str, filename: str | None = None
-) -> str | None:
+) -> str:
     """Stream ``url`` into the cache with a live bar; verify sha256; atomic move into place.
 
-    Returns the final cache path on success, or ``None`` on any failure (network, sha mismatch) --
-    callers treat this as best-effort. ``prefix`` locates the shared cache (see paths.cache_dir);
-    ``filename`` only supplies the cache entry's cosmetic suffix (identity is the sha).
+    Returns the final cache path on success and raises ``ModelMaterializationError`` on failure.
+    Optional prefetch callers may catch that error and continue. ``prefix`` locates the shared cache.
     """
+    if not _SHA256.fullmatch(sha256):
+        raise ModelMaterializationError(f"invalid SHA-256 digest {sha256!r}")
+    if type(size_bytes) is not int or size_bytes <= 0:
+        raise ModelMaterializationError(f"invalid declared size {size_bytes!r}")
+    try:
+        cache = paths.prepare_cache_dir(prefix)
+    except OSError as exc:
+        raise ModelMaterializationError(f"could not prepare cache: {exc}") from exc
     dest = paths.cached_path(sha256, prefix, filename)
-    if os.path.exists(dest):
-        return dest  # already cached -- nothing to do
-    os.makedirs(paths.cache_dir(prefix), exist_ok=True)
-    tmp = f"{dest}.partial.{os.getpid()}"
+    if file_matches(dest, sha256, size_bytes):
+        return dest
+
+    tmp = ""
 
     h = hashlib.sha256()
     done = 0
-    total = size_bytes if size_bytes and size_bytes > 0 else 0
+    total = size_bytes
     start = time.monotonic()
+    rendered = False
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "conda-model-runtime"})
-        with urllib.request.urlopen(req, timeout=30) as resp, open(tmp, "wb") as out:
-            if not total:
-                try:
-                    total = int(resp.headers.get("Content-Length") or 0)
-                except (TypeError, ValueError):
-                    total = 0
-            while True:
-                chunk = resp.read(1024 * 1024)
-                if not chunk:
-                    break
+        with (
+            urllib.request.urlopen(req, timeout=30) as resp,
+            tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=cache,
+                prefix=".partial-",
+                delete=False,
+            ) as out,
+        ):
+            tmp = out.name
+            while chunk := resp.read(1024 * 1024):
+                if done + len(chunk) > size_bytes:
+                    raise ModelMaterializationError(
+                        f"downloaded size exceeds declared size for {filename or sha256} "
+                        f"({size_bytes} bytes)"
+                    )
                 out.write(chunk)
                 h.update(chunk)
                 done += len(chunk)
                 _render_bar(done, total, time.monotonic() - start)
-        sys.stderr.write("\n")
-        sys.stderr.flush()
+                rendered = True
 
         got = h.hexdigest()
-        if got != sha256:
-            print(
-                f"conda-model: weights sha256 mismatch (expected {sha256}, got {got}); discarding",
-                file=sys.stderr,
+        if done != size_bytes:
+            raise ModelMaterializationError(
+                f"downloaded size mismatch for {filename or sha256} "
+                f"(expected {size_bytes}, got {done})"
             )
-            _quiet_remove(tmp)
-            return None
+        if got != sha256:
+            raise ModelMaterializationError(
+                f"downloaded SHA-256 mismatch for {filename or sha256} "
+                f"(expected {sha256}, got {got})"
+            )
+        os.chmod(tmp, 0o644)
         os.replace(tmp, dest)  # atomic within the cache filesystem
+        tmp = ""
         return dest
+    except ModelMaterializationError:
+        if file_matches(dest, sha256, size_bytes):
+            return dest
+        raise
     except (
-        Exception
-    ) as exc:  # network down, timeout, disk -- best-effort, never abort the caller
-        sys.stderr.write("\n")
-        sys.stderr.flush()
-        print(
-            f"conda-model: weights fetch failed ({type(exc).__name__}: {exc})",
-            file=sys.stderr,
-        )
-        _quiet_remove(tmp)
-        return None
+        OSError,
+        ValueError,
+        urllib.error.URLError,
+        http.client.HTTPException,
+    ) as exc:
+        if file_matches(dest, sha256, size_bytes):
+            return dest
+        raise ModelMaterializationError(
+            f"could not download {filename or sha256}: {exc}"
+        ) from exc
+    finally:
+        if rendered:
+            sys.stderr.write("\n")
+            sys.stderr.flush()
+        if tmp:
+            _quiet_remove(tmp)
 
 
 def _quiet_remove(path: str) -> None:

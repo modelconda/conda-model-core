@@ -38,6 +38,7 @@ import os
 import sys
 
 from . import dispatch, ensure
+from .exceptions import ModelMaterializationError, PointerValidationError
 
 # Diagnostics from the shared handlers should name the verb the pixi user typed.
 dispatch.MSG_PREFIX = "conda-model"
@@ -97,17 +98,16 @@ def _load_pointer(prefix: str, model: str) -> tuple[str, dict] | None:
 
 
 def _ensure_present(ptr_path: str, prefix: str, model: str) -> str | None:
-    """Lazily materialize the pointer's weights (check-first) and confirm they landed. Returns the
-    resolved absolute path, or None (after an error) if they could not be made present."""
-    weights = ensure.ensure_weights(ptr_path, prefix)
-    if not weights or not (os.path.isfile(weights) or os.path.isdir(weights)):
-        _err(f"conda-model: weights for '{model}' are not present:")
-        _err(f"  {weights}")
-        _err(
-            "  (offline? the pointer is valid but the weights could not be fetched -- re-run online.)"
-        )
+    """Return fully verified weights, or render one materialization failure."""
+    try:
+        return ensure.ensure_weights(ptr_path, prefix)
+    except (
+        PointerValidationError,
+        ModelMaterializationError,
+        OSError,
+    ) as exc:
+        _err(f"conda-model: failed to materialize weights for '{model}': {exc}")
         return None
-    return weights
 
 
 def _installed_models(prefix: str) -> list[str]:
@@ -142,13 +142,10 @@ def _cmd_fetch(prefix: str, models: list[str]) -> int:
         if not (pointer.get("files") or []):
             print(f"conda-model: {model} is gate/solve-only — no weights to fetch")
             continue
-        weights = ensure.ensure_weights(ptr_path, prefix)
-        if weights and (os.path.isfile(weights) or os.path.isdir(weights)):
+        weights = _ensure_present(ptr_path, prefix, model)
+        if weights is not None:
             print(f"conda-model: {model} weights present — {weights}")
         else:
-            _err(
-                f"conda-model: {model} weights could not be fetched (offline? re-run online)"
-            )
             failed += 1
     return 1 if failed else 0
 
@@ -191,7 +188,9 @@ def _cmd_run(prefix: str, model: str, prompt: str, extra: list[str]) -> int:
         return 2
 
     weights = _ensure_present(ptr_path, prefix, model)
-    if weights is None:
+    if not weights:
+        if weights is not None:
+            _err(f"conda-model: model '{model}' declares no runnable weights")
         return 1
     return handler(prefix, weights, prompt, extra)
 
@@ -219,7 +218,9 @@ def _cmd_chat(prefix: str, model: str, extra: list[str]) -> int:
         return 2
 
     weights = _ensure_present(ptr_path, prefix, model)
-    if weights is None:
+    if not weights:
+        if weights is not None:
+            _err(f"conda-model: model '{model}' declares no runnable weights")
         return 1
     return handler(prefix, weights, extra)
 
@@ -245,7 +246,9 @@ def _cmd_serve(
         return 1
 
     weights = _ensure_present(ptr_path, prefix, model)
-    if weights is None:
+    if not weights:
+        if weights is not None:
+            _err(f"conda-model: model '{model}' declares no runnable weights")
         return 1
     return handler(prefix, weights, host, port, api_key, extra)
 

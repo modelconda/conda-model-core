@@ -14,6 +14,12 @@ points this at it.
 from __future__ import annotations
 
 import os
+import stat
+import tempfile
+import time
+
+CACHE_MARKER = ".conda-model-cache-v1"
+_CACHE_MARKER_CONTENT = "owned by conda-model-runtime\n"
 
 
 def root_prefix(prefix: str) -> str:
@@ -21,9 +27,8 @@ def root_prefix(prefix: str) -> str:
 
     A named env lives at ``<root>/envs/<name>``; the base/root env IS ``<root>``. Stripping at the
     first ``/envs/`` segment recovers the root in both cases -- identical to the post-link's shell
-    ``${PREFIX%%/envs/*}``. A pixi env (``<project>/.pixi/envs/<name>``) has no ``/envs/`` conda
-    layout, so it resolves to the env prefix itself, which is correct: pixi has no shared root and
-    each env keeps its own cache.
+    ``${PREFIX%%/envs/*}``. A pixi env at ``<project>/.pixi/envs/<name>`` therefore shares the cache
+    at ``<project>/.pixi/conda-model-cache`` with the project's other environments.
     """
     marker = os.sep + "envs" + os.sep
     idx = prefix.find(marker)
@@ -40,6 +45,90 @@ def cache_dir(prefix: str) -> str:
     if override:
         return override
     return os.path.join(root_prefix(prefix), "conda-model-cache")
+
+
+def cache_is_owned_path(cache: str) -> bool:
+    """Whether ``cache`` carries the conda-model ownership marker."""
+    marker = os.path.join(cache, CACHE_MARKER)
+    try:
+        cache_stat = os.lstat(cache)
+        marker_stat = os.lstat(marker)
+        if not stat.S_ISDIR(cache_stat.st_mode) or not stat.S_ISREG(
+            marker_stat.st_mode
+        ):
+            return False
+        with open(marker, encoding="utf-8") as fh:
+            opened = os.fstat(fh.fileno())
+            return (opened.st_dev, opened.st_ino) == (
+                marker_stat.st_dev,
+                marker_stat.st_ino,
+            ) and fh.read() == _CACHE_MARKER_CONTENT
+    except (OSError, UnicodeError):
+        return False
+
+
+def prepare_cache_dir(prefix: str) -> str:
+    """Create or safely adopt the cache directory and mark it as conda-model-owned.
+
+    A nonempty explicit override is never adopted automatically. This prevents a bad
+    ``CONDA_MODEL_CACHE`` value from making unrelated files eligible for cleanup.
+    """
+    cache = cache_dir(prefix)
+    if os.path.lexists(cache):
+        if os.path.islink(cache) or not os.path.isdir(cache):
+            raise OSError(f"cache path is not a regular directory: {cache}")
+    else:
+        os.makedirs(cache, exist_ok=True)
+        if os.path.islink(cache) or not os.path.isdir(cache):
+            raise OSError(f"cache path is not a regular directory: {cache}")
+
+    if cache_is_owned_path(cache):
+        return cache
+    entries = [
+        name
+        for name in os.listdir(cache)
+        if name != CACHE_MARKER and not name.startswith(".marker-")
+    ]
+    if cache_is_owned_path(cache):
+        return cache
+    if os.environ.get("CONDA_MODEL_CACHE") and entries:
+        raise OSError(f"refusing to adopt nonempty cache override: {cache}")
+
+    marker = os.path.join(cache, CACHE_MARKER)
+    tmp = ""
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=cache,
+            prefix=".marker-",
+            delete=False,
+        ) as fh:
+            tmp = fh.name
+            fh.write(_CACHE_MARKER_CONTENT)
+        os.chmod(tmp, 0o644)
+        try:
+            os.link(tmp, marker)
+        except FileExistsError:
+            pass
+        except OSError:
+            try:
+                with open(marker, "x", encoding="utf-8") as marker_file:
+                    marker_file.write(_CACHE_MARKER_CONTENT)
+                os.chmod(marker, 0o644)
+            except FileExistsError:
+                pass
+    finally:
+        if tmp:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+    for _ in range(50):
+        if cache_is_owned_path(cache):
+            return cache
+        time.sleep(0.01)
+    raise OSError(f"invalid conda-model cache ownership marker: {marker}")
 
 
 def _suffix(filename: str | None) -> str:

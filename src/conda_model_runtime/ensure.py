@@ -19,30 +19,38 @@ resolver every reader (plugin subcommand, CLI, doc-summarizer) uses.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import shutil
+import stat
 import sys
 import tempfile
 import unicodedata
 from urllib.parse import urlsplit
 
-from .fetch import _fmt_size, download_to_cache
+from .exceptions import ModelMaterializationError, PointerValidationError
+from .fetch import (
+    _fmt_size,
+    download_to_cache,
+    file_matches,
+)
 
 POINTER_SCHEMA_VERSION = 2
+OWNERSHIP_RECEIPT_PREFIX = ".conda-model-owned-"
 _COMMIT_SHA = re.compile(r"[0-9a-f]{40}")
 _FILE_SHA = re.compile(r"[0-9a-f]{64}")
-
-
-class PointerValidationError(ValueError):
-    """The pointer does not satisfy the supported on-disk contract."""
 
 
 def validate_path_component(value: object, field: str) -> str:
     """Return one safe relative path component or raise ``PointerValidationError``."""
     if not isinstance(value, str) or not value:
         raise PointerValidationError(f"{field} must be a non-empty string")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise PointerValidationError(f"{field} must be valid UTF-8") from exc
     invalid = '<>:"/\\|?*'
     stem = value.split(".", 1)[0].rstrip(" ").upper()
     reserved = stem in {"CON", "PRN", "AUX", "NUL"} or (
@@ -104,6 +112,14 @@ def validate_pointer(value: object) -> dict:
         filename = validate_path_component(
             file.get("filename"), f"files[{index}].filename"
         )
+        if filename.casefold() == "conda-model.json":
+            raise PointerValidationError(
+                f"files[{index}].filename is reserved for the pointer"
+            )
+        if filename.casefold().startswith(OWNERSHIP_RECEIPT_PREFIX):
+            raise PointerValidationError(
+                f"files[{index}].filename uses the runtime ownership prefix"
+            )
         portable_filename = unicodedata.normalize("NFC", filename).casefold()
         if portable_filename in portable_filenames:
             raise PointerValidationError(f"duplicate filename {filename!r}")
@@ -157,8 +173,13 @@ def load_pointer(path: str) -> dict:
     """Read and validate a ``conda-model.json`` pointer."""
     if os.path.islink(path):
         raise PointerValidationError("pointer must not be a symlink")
-    with open(path, encoding="utf-8") as fh:
-        return validate_pointer(json.load(fh))
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return validate_pointer(json.load(fh))
+    except json.JSONDecodeError as exc:
+        raise PointerValidationError(f"pointer is not valid JSON: {exc.msg}") from exc
+    except UnicodeError as exc:
+        raise PointerValidationError(f"pointer is not valid UTF-8: {exc}") from exc
 
 
 def prefix_from_pointer(pointer_path: str) -> str:
@@ -209,89 +230,169 @@ def _installed_pointer_dir(pointer_path: str, prefix: str, pointer: dict) -> str
             "model_id must match the installed model directory"
         )
 
+    real_prefix = os.path.realpath(prefix)
+    expected_dir = os.path.join(
+        real_prefix, "share", "conda-model", pointer["model_id"]
+    )
     pointer_dir = os.path.realpath(lexical_dir)
-    model_root = os.path.realpath(os.path.join(prefix, "share", "conda-model"))
-    try:
-        contained = os.path.commonpath((model_root, pointer_dir)) == model_root
-    except ValueError:
-        contained = False
-    if not contained or os.path.dirname(pointer_dir) != model_root:
+    if os.path.normcase(pointer_dir) != os.path.normcase(expected_dir):
         raise PointerValidationError(
-            "pointer must be directly beneath <prefix>/share/conda-model"
+            "pointer must be directly beneath <prefix>/share/conda-model without symlinked components"
         )
     return pointer_dir
 
 
-def ensure_weights(pointer_path: str | None, prefix: str | None = None) -> str:
-    """Materialize the pointer's declared weights into the env (idempotent, best-effort, check-first).
+def materialization_complete(pointer: dict, pointer_dir: str) -> bool:
+    """Whether every declared file is a verified regular file in ``pointer_dir``."""
+    pointer = validate_pointer(pointer)
+    return all(
+        file_matches(
+            os.path.join(pointer_dir, file["filename"]),
+            file["source_sha256"],
+            file["size_bytes"],
+        )
+        for file in pointer["files"]
+    )
 
-    Returns the resolved absolute weights path (file for single-file, dir for multi-file, ``""`` for
-    solve/gate-only). Never raises: a missing/broken pointer or a network failure returns the best
-    path it can and lets the caller's own weights-present check report the gap.
+
+def ownership_receipt_path(pointer_dir: str, filename: str) -> str:
+    """Return the runtime-owned receipt path for one materialized file."""
+    name_digest = hashlib.sha256(filename.encode()).hexdigest()
+    return os.path.join(pointer_dir, f"{OWNERSHIP_RECEIPT_PREFIX}{name_digest}.json")
+
+
+def _write_ownership_receipt(
+    pointer_dir: str, filename: str, sha256: str, size_bytes: int
+) -> None:
+    """Atomically record a runtime-published file for pointerless cleanup."""
+    receipt = ownership_receipt_path(pointer_dir, filename)
+    tmp = ""
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=pointer_dir,
+            prefix=".receipt-",
+            delete=False,
+        ) as fh:
+            tmp = fh.name
+            json.dump(
+                {
+                    "schema_version": 1,
+                    "filename": filename,
+                    "sha256": sha256,
+                    "size_bytes": size_bytes,
+                },
+                fh,
+                sort_keys=True,
+            )
+            fh.write("\n")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, receipt)
+        tmp = ""
+    finally:
+        if tmp:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
+def _publish_cached_file(
+    cached: str, out: str, filename: str, sha256: str, size_bytes: int
+) -> None:
+    """Atomically publish one verified cache file without following destination links."""
+    pointer_dir = os.path.dirname(out)
+    staging_dir = tempfile.mkdtemp(prefix=".conda-model-", dir=pointer_dir)
+    staged = os.path.join(staging_dir, filename)
+    try:
+        try:
+            os.link(cached, staged)
+        except FileNotFoundError:
+            raise
+        except OSError:
+            flags = (
+                os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+            )
+            fd = os.open(cached, flags)
+            with os.fdopen(fd, "rb") as source, open(staged, "xb") as target:
+                shutil.copyfileobj(source, target)
+            os.chmod(staged, 0o644)
+        if not file_matches(staged, sha256, size_bytes):
+            raise ModelMaterializationError(
+                f"cached file for {filename!r} changed during materialization"
+            )
+        _write_ownership_receipt(pointer_dir, filename, sha256, size_bytes)
+        os.replace(staged, out)
+    finally:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+
+
+def ensure_weights(pointer_path: str | None, prefix: str | None = None) -> str:
+    """Materialize and verify every declared weight file in the environment.
+
+    Returns the resolved absolute weights path only after every declared file verifies. Solve-only
+    pointers return ``""``. Pointer and materialization failures raise typed errors for the command
+    boundary to render once.
 
     Files go through the shared content-addressed cache and are HARDLINKED into the env (``cp``
     fallback across filesystems), so weights live once on disk and the hardlink count is the refcount
     (see gc.py).
     """
-    if not pointer_path or not os.path.isfile(pointer_path):
-        return ""
-    try:
-        pointer = load_pointer(pointer_path)
-        if prefix is None:
-            prefix = prefix_from_pointer(pointer_path)
-        pointer_dir = _installed_pointer_dir(pointer_path, prefix, pointer)
-    except (OSError, ValueError) as exc:
-        print(f"conda-model: invalid pointer {pointer_path}: {exc}", file=sys.stderr)
-        return ""
+    if not pointer_path:
+        raise PointerValidationError("pointer path is required")
+    pointer = load_pointer(pointer_path)
+    if prefix is None:
+        prefix = prefix_from_pointer(pointer_path)
+    pointer_dir = _installed_pointer_dir(pointer_path, prefix, pointer)
 
-    for f in pointer["files"]:
-        filename = f["filename"]
-        url = f["source_url"]
+    for file in pointer["files"]:
+        filename = file["filename"]
         out = os.path.join(pointer_dir, filename)
-        if os.path.islink(out):
-            print(
-                f"conda-model: refusing symlink destination {out}",
-                file=sys.stderr,
-            )
-            return ""
-        if os.path.exists(out):
-            continue  # CHECK-FIRST: already materialized (prior run, or a native PM fetch) -> no-op
+        sha256 = file["source_sha256"]
+        size_bytes = file["size_bytes"]
+        if file_matches(out, sha256, size_bytes):
+            continue
+        if os.path.lexists(out):
+            out_stat = os.lstat(out)
+            if stat.S_ISLNK(out_stat.st_mode):
+                raise ModelMaterializationError(
+                    f"refusing symlink destination for {filename!r}"
+                )
+            if not stat.S_ISREG(out_stat.st_mode):
+                raise ModelMaterializationError(
+                    f"destination for {filename!r} is not a regular file"
+                )
 
-        sha = f["source_sha256"]
-        size = f["size_bytes"]
-        mid = pointer["model_id"]
-        size_note = f" ({_fmt_size(size)})" if size else ""
+        size_note = f" ({_fmt_size(size_bytes)})"
         print(
-            f"conda-model: fetching {mid} weights — {filename}{size_note}",
+            f"conda-model: fetching {pointer['model_id']} weights — {filename}{size_note}",
             file=sys.stderr,
         )
-        os.makedirs(pointer_dir, exist_ok=True)
-        cached = download_to_cache(url, sha, size, prefix, filename)
-        if cached:
+        cached = download_to_cache(
+            file["source_url"],
+            sha256,
+            size_bytes,
+            prefix,
+            filename,
+        )
+        for attempt in range(2):
             try:
-                os.link(cached, out)  # hardlink: no extra disk, refcount via st_nlink
-            except OSError:
-                tmp = ""
-                try:
-                    with (
-                        open(cached, "rb") as source,
-                        tempfile.NamedTemporaryFile(
-                            mode="wb",
-                            dir=pointer_dir,
-                            prefix=f".{filename}.",
-                            suffix=".partial",
-                            delete=False,
-                        ) as target,
-                    ):
-                        tmp = target.name
-                        shutil.copyfileobj(source, target)
-                    os.replace(tmp, out)
-                finally:
-                    if tmp:
-                        try:
-                            os.remove(tmp)
-                        except OSError:
-                            pass
+                _publish_cached_file(cached, out, filename, sha256, size_bytes)
+                break
+            except (ModelMaterializationError, OSError) as exc:
+                if attempt == 0 and not file_matches(cached, sha256, size_bytes):
+                    cached = download_to_cache(
+                        file["source_url"],
+                        sha256,
+                        size_bytes,
+                        prefix,
+                        filename,
+                    )
+                    continue
+                raise ModelMaterializationError(
+                    f"could not publish {pointer['model_id']} file {filename!r}: {exc}"
+                ) from exc
 
     return resolved_weights_path(pointer, pointer_dir)
 
@@ -308,7 +409,12 @@ def _main(argv: list[str]) -> int:
             file=sys.stderr,
         )
         return 2
-    print(ensure_weights(argv[0]))
+    try:
+        weights = ensure_weights(argv[0])
+    except (PointerValidationError, ModelMaterializationError, OSError) as exc:
+        print(f"conda-model: {exc}", file=sys.stderr)
+        return 1
+    print(weights)
     return 0
 
 
