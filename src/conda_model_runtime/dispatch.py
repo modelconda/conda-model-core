@@ -24,7 +24,7 @@ import subprocess
 import sys
 
 # Set by the front end before dispatching (see module docstring). Default keeps the plugin's text.
-MSG_PREFIX = "conda model"
+MSG_PREFIX: str = "conda model"
 
 
 def _err(msg: str) -> None:
@@ -51,7 +51,7 @@ def _strip_llama_cli_banner(out: str, prompt: str) -> str:
     if start is None:
         return out  # markers gone -> don't risk hiding the answer
     body = []
-    for ln in lines[start + 1:]:
+    for ln in lines[start + 1 :]:
         s = ln.strip()
         if s.startswith("[ Prompt:") or s == "Exiting..." or s.startswith("[ EOG"):
             break
@@ -60,7 +60,9 @@ def _strip_llama_cli_banner(out: str, prompt: str) -> str:
     return (text + "\n") if text else out
 
 
-def _run_llamacpp(prefix: str, weights: str, prompt: str, extra: list[str] | None = None) -> int:
+def _run_llamacpp(
+    prefix: str, weights: str, prompt: str, extra: list[str] | None = None
+) -> int:
     """ONE-SHOT delegate to the engine's own llama.cpp binary. We do not reimplement inference.
 
     llama.cpp renamed/removed binaries across versions: older builds ship ``llama-run`` (weights +
@@ -86,8 +88,12 @@ def _run_llamacpp(prefix: str, weights: str, prompt: str, extra: list[str] | Non
             return 1
 
     if not os.path.isfile(llama_cli):
-        _err(f"{MSG_PREFIX}: no llama.cpp runner found in {bindir} (looked for llama-run, llama-cli)")
-        _err("  the engine (llamacpp-engine -> llama.cpp) is not installed in this environment.")
+        _err(
+            f"{MSG_PREFIX}: no llama.cpp runner found in {bindir} (looked for llama-run, llama-cli)"
+        )
+        _err(
+            "  the engine (llamacpp-engine -> llama.cpp) is not installed in this environment."
+        )
         return 1
 
     # llama-cli (newer llama.cpp, which dropped llama-run): flag-based, and -no-cnv alone never exits,
@@ -97,13 +103,26 @@ def _run_llamacpp(prefix: str, weights: str, prompt: str, extra: list[str] | Non
     # `extra` (user's post-`--` flags) go LAST so they win on conflict. Caveat: a flag that re-enables
     # conversation mode (undoing our -no-cnv/-st) can break the one-shot stdout-stripping below -- a
     # documented limit of passthrough on this path, not something we guard against.
-    argv = [llama_cli, "-m", weights, "-p", prompt, "-n", "512", "-no-cnv", "-st",
-            "--no-display-prompt", *extra]
+    argv = [
+        llama_cli,
+        "-m",
+        weights,
+        "-p",
+        prompt,
+        "-n",
+        "512",
+        "-no-cnv",
+        "-st",
+        "--no-display-prompt",
+        *extra,
+    ]
     try:
         # Capture stdout so we can strip llama-cli's interactive preamble and print only the generated
         # text (prompts are short + generation is quick, so buffering costs little). stderr (load logs)
         # passes through untouched; stdin from /dev/null keeps the single turn from blocking.
-        proc = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
+        proc = subprocess.run(
+            argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True
+        )
     except OSError as exc:
         _err(f"{MSG_PREFIX}: failed to exec llama-cli: {exc}")
         return 1
@@ -119,13 +138,23 @@ def _chat_llamacpp(prefix: str, weights: str, extra: list[str] | None = None) ->
     bindir = os.path.join(prefix, "bin")
     llama_run = os.path.join(bindir, "llama-run")
     llama_cli = os.path.join(bindir, "llama-cli")
-    base = [llama_run, weights] if os.path.isfile(llama_run) else [llama_cli, "-m", weights]
+    base = (
+        [llama_run, weights]
+        if os.path.isfile(llama_run)
+        else [llama_cli, "-m", weights]
+    )
     argv = [*base, *extra]
     if not os.path.isfile(argv[0]):
-        _err(f"{MSG_PREFIX}: no llama.cpp runner found in {bindir} (looked for llama-run, llama-cli)")
-        _err("  the engine (llamacpp-engine -> llama.cpp) is not installed in this environment.")
+        _err(
+            f"{MSG_PREFIX}: no llama.cpp runner found in {bindir} (looked for llama-run, llama-cli)"
+        )
+        _err(
+            "  the engine (llamacpp-engine -> llama.cpp) is not installed in this environment."
+        )
         return 1
-    _err(f"{MSG_PREFIX}: interactive chat (llama.cpp). Ctrl-C or the engine's own exit command to quit.")
+    _err(
+        f"{MSG_PREFIX}: interactive chat (llama.cpp). Ctrl-C or the engine's own exit command to quit."
+    )
     try:
         return subprocess.run(argv).returncode
     except KeyboardInterrupt:
@@ -135,7 +164,9 @@ def _chat_llamacpp(prefix: str, weights: str, extra: list[str] | None = None) ->
         return 1
 
 
-def _run_mlx(prefix: str, weights: str, prompt: str, extra: list[str] | None = None) -> int:
+def _run_mlx(
+    prefix: str, weights: str, prompt: str, extra: list[str] | None = None
+) -> int:
     """ONE-SHOT delegate to Apple MLX's ``mlx_lm.generate`` (osx-arm64). ``weights`` is the model DIR
     (safetensors + tokenizer/config), loaded with ``--model <dir>``. No reimplemented inference --
     same hand-off shape as llama.cpp. Interactive chat is ``_chat_mlx`` (``mlx_lm.chat``); this path
@@ -144,7 +175,9 @@ def _run_mlx(prefix: str, weights: str, prompt: str, extra: list[str] | None = N
     mlx_gen = os.path.join(bindir, "mlx_lm.generate")
     if not os.path.isfile(mlx_gen):
         _err(f"{MSG_PREFIX}: mlx_lm.generate not found at {mlx_gen}")
-        _err("  the engine (mlx-engine -> mlx-lm) is not installed in this environment (Apple Silicon only).")
+        _err(
+            "  the engine (mlx-engine -> mlx-lm) is not installed in this environment (Apple Silicon only)."
+        )
         return 1
     argv = [mlx_gen, "--model", weights, "--prompt", prompt, *(extra or [])]
     try:
@@ -165,9 +198,13 @@ def _chat_mlx(prefix: str, weights: str, extra: list[str] | None = None) -> int:
     mlx_chat = os.path.join(bindir, "mlx_lm.chat")
     if not os.path.isfile(mlx_chat):
         _err(f"{MSG_PREFIX}: mlx_lm.chat not found at {mlx_chat}")
-        _err("  the engine (mlx-engine -> mlx-lm) is not installed in this environment (Apple Silicon only).")
+        _err(
+            "  the engine (mlx-engine -> mlx-lm) is not installed in this environment (Apple Silicon only)."
+        )
         return 1
-    _err(f"{MSG_PREFIX}: interactive chat (MLX). Ctrl-C or the engine's own exit command to quit.")
+    _err(
+        f"{MSG_PREFIX}: interactive chat (MLX). Ctrl-C or the engine's own exit command to quit."
+    )
     argv = [mlx_chat, "--model", weights, *(extra or [])]
     try:
         return subprocess.run(argv).returncode
@@ -178,7 +215,9 @@ def _chat_mlx(prefix: str, weights: str, extra: list[str] | None = None) -> int:
         return 1
 
 
-def _run_vllm(prefix: str, weights: str, prompt: str, extra: list[str] | None = None) -> int:
+def _run_vllm(
+    prefix: str, weights: str, prompt: str, extra: list[str] | None = None
+) -> int:
     """ONE-SHOT delegate to the engine's own vLLM runtime (CUDA box only).
 
     `weights` is the model DIR (multi-file safetensors + tokenizer/config, like MLX). vLLM ships no
@@ -194,13 +233,17 @@ def _run_vllm(prefix: str, weights: str, prompt: str, extra: list[str] | None = 
     """
     py = os.path.join(prefix, "bin", "python")
     if not os.path.isfile(py):
-        _err(f"{MSG_PREFIX}: python not found at {py} (the '{prefix}' env is incomplete).")
+        _err(
+            f"{MSG_PREFIX}: python not found at {py} (the '{prefix}' env is incomplete)."
+        )
         return 1
     if extra:
         # This path is an inline `python -c` driver, not a flag-taking CLI, so there is nowhere to
         # forward native flags. Say so plainly rather than silently dropping them, then generate anyway.
-        _err(f"{MSG_PREFIX}: extra args after -- are ignored for vLLM one-shot (no CLI); "
-             f"use '{MSG_PREFIX} serve' for a tunable vLLM endpoint.")
+        _err(
+            f"{MSG_PREFIX}: extra args after -- are ignored for vLLM one-shot (no CLI); "
+            f"use '{MSG_PREFIX} serve' for a tunable vLLM endpoint."
+        )
     # Inline one-shot driver: load the model DIR, generate once, print only the completion text.
     driver = (
         "import sys\n"
@@ -218,7 +261,9 @@ def _run_vllm(prefix: str, weights: str, prompt: str, extra: list[str] | None = 
         return 1
 
 
-def _run_whispercpp(prefix: str, weights: str, audio: str, extra: list[str] | None = None) -> int:
+def _run_whispercpp(
+    prefix: str, weights: str, audio: str, extra: list[str] | None = None
+) -> int:
     """ASR (speech->text): hand off to whisper.cpp's own `whisper-cli`. No reimplemented inference.
 
     `audio` is a path to an AUDIO FILE (wav/mp3/...), supplied via `conda model run <model> --audio`
@@ -237,14 +282,23 @@ def _run_whispercpp(prefix: str, weights: str, audio: str, extra: list[str] | No
         whisper = legacy if os.path.isfile(legacy) else whisper
     if not os.path.isfile(whisper):
         _err(f"{MSG_PREFIX}: whisper-cli not found in {bindir}")
-        _err("  the engine (whispercpp-engine -> whisper.cpp) is not installed in this environment.")
+        _err(
+            "  the engine (whispercpp-engine -> whisper.cpp) is not installed in this environment."
+        )
         return 1
 
     if not os.path.isfile(audio):
         _err(f"{MSG_PREFIX}: audio file not found: {audio}")
         return 1
 
-    argv = [whisper, "-m", weights, "-f", audio, *(extra or [])]  # native flags after `--` (e.g. -t 8)
+    argv = [
+        whisper,
+        "-m",
+        weights,
+        "-f",
+        audio,
+        *(extra or []),
+    ]  # native flags after `--` (e.g. -t 8)
     try:
         return subprocess.run(argv, stdin=subprocess.DEVNULL).returncode
     except OSError as exc:
@@ -261,8 +315,13 @@ def _find_gguf_pair(weights_dir: str) -> tuple[str | None, str | None]:
     return model, mmproj
 
 
-def _run_llamacpp_mtmd(prefix: str, weights: str, image: str, prompt: str = "",
-                       extra: list[str] | None = None) -> int:
+def _run_llamacpp_mtmd(
+    prefix: str,
+    weights: str,
+    image: str,
+    prompt: str = "",
+    extra: list[str] | None = None,
+) -> int:
     """VISION (image+text->text): hand off to llama.cpp's OWN multimodal binary `llama-mtmd-cli`.
 
     Same llama.cpp package/engine as the text path -- just a different shipped binary. `weights` is the
@@ -274,13 +333,17 @@ def _run_llamacpp_mtmd(prefix: str, weights: str, image: str, prompt: str = "",
     mtmd = os.path.join(bindir, "llama-mtmd-cli")
     if not os.path.isfile(mtmd):
         _err(f"{MSG_PREFIX}: llama-mtmd-cli not found in {bindir}")
-        _err("  the engine (llamacpp-engine -> llama.cpp) is installed but ships no multimodal binary;")
+        _err(
+            "  the engine (llamacpp-engine -> llama.cpp) is installed but ships no multimodal binary;"
+        )
         _err("  a newer llama.cpp build is needed for vision (image-text-to-text).")
         return 1
 
     model, mmproj = _find_gguf_pair(weights)
     if not model or not mmproj:
-        _err(f"{MSG_PREFIX}: vision model needs a model .gguf + an mmproj projector .gguf in {weights}")
+        _err(
+            f"{MSG_PREFIX}: vision model needs a model .gguf + an mmproj projector .gguf in {weights}"
+        )
         _err(f"  found: model={model!r} mmproj={mmproj!r}")
         return 1
     if not os.path.isfile(image):
@@ -288,7 +351,18 @@ def _run_llamacpp_mtmd(prefix: str, weights: str, image: str, prompt: str = "",
         return 1
     prompt = prompt or "Describe this image."
 
-    argv = [mtmd, "-m", model, "--mmproj", mmproj, "--image", image, "-p", prompt, *(extra or [])]
+    argv = [
+        mtmd,
+        "-m",
+        model,
+        "--mmproj",
+        mmproj,
+        "--image",
+        image,
+        "-p",
+        prompt,
+        *(extra or []),
+    ]
     try:
         return subprocess.run(argv, stdin=subprocess.DEVNULL).returncode
     except OSError as exc:
@@ -296,19 +370,29 @@ def _run_llamacpp_mtmd(prefix: str, weights: str, image: str, prompt: str = "",
         return 1
 
 
-def _serve_llamacpp(prefix: str, weights: str, host: str, port: str, api_key: str | None,
-                    extra: list[str] | None = None) -> int:
+def _serve_llamacpp(
+    prefix: str,
+    weights: str,
+    host: str,
+    port: str,
+    api_key: str | None,
+    extra: list[str] | None = None,
+) -> int:
     """Hand off to llama.cpp's own OpenAI-compatible server (`llama-server`). No reimplemented server."""
     llama_server = os.path.join(prefix, "bin", "llama-server")
     if not os.path.isfile(llama_server):
         _err(f"{MSG_PREFIX}: llama-server not found at {llama_server}")
-        _err("  the engine (llamacpp-engine -> llama.cpp) is not installed in this environment.")
+        _err(
+            "  the engine (llamacpp-engine -> llama.cpp) is not installed in this environment."
+        )
         return 1
     argv = [llama_server, "-m", weights, "--host", host, "--port", port]
     if api_key:
         argv += ["--api-key", api_key]
     argv += extra or []  # verbatim native flags after `--` (e.g. -c 8192, --parallel 4)
-    _err(f"{MSG_PREFIX}: serving on http://{host}:{port}/v1 (OpenAI-compatible; Ctrl-C to stop)")
+    _err(
+        f"{MSG_PREFIX}: serving on http://{host}:{port}/v1 (OpenAI-compatible; Ctrl-C to stop)"
+    )
     try:
         return subprocess.run(argv).returncode
     except KeyboardInterrupt:
@@ -318,21 +402,33 @@ def _serve_llamacpp(prefix: str, weights: str, host: str, port: str, api_key: st
         return 1
 
 
-def _serve_mlx(prefix: str, weights: str, host: str, port: str, api_key: str | None,
-               extra: list[str] | None = None) -> int:
+def _serve_mlx(
+    prefix: str,
+    weights: str,
+    host: str,
+    port: str,
+    api_key: str | None,
+    extra: list[str] | None = None,
+) -> int:
     """Hand off to Apple MLX's own OpenAI-compatible server (`mlx_lm.server`, osx-arm64)."""
     mlx_server = os.path.join(prefix, "bin", "mlx_lm.server")
     if not os.path.isfile(mlx_server):
         _err(f"{MSG_PREFIX}: mlx_lm.server not found at {mlx_server}")
-        _err("  the engine (mlx-engine -> mlx-lm) is not installed in this environment (Apple Silicon only).")
+        _err(
+            "  the engine (mlx-engine -> mlx-lm) is not installed in this environment (Apple Silicon only)."
+        )
         return 1
     if api_key:
         # mlx_lm.server has no auth flag; refuse rather than silently serve an unauthenticated endpoint.
-        _err(f"{MSG_PREFIX}: --api-key is not supported by the MLX server (mlx_lm.server has no auth flag).")
+        _err(
+            f"{MSG_PREFIX}: --api-key is not supported by the MLX server (mlx_lm.server has no auth flag)."
+        )
         return 1
     argv = [mlx_server, "--model", weights, "--host", host, "--port", port]
     argv += extra or []  # verbatim native flags after `--`
-    _err(f"{MSG_PREFIX}: serving on http://{host}:{port}/v1 (OpenAI-compatible; Ctrl-C to stop)")
+    _err(
+        f"{MSG_PREFIX}: serving on http://{host}:{port}/v1 (OpenAI-compatible; Ctrl-C to stop)"
+    )
     try:
         return subprocess.run(argv).returncode
     except KeyboardInterrupt:
@@ -342,8 +438,14 @@ def _serve_mlx(prefix: str, weights: str, host: str, port: str, api_key: str | N
         return 1
 
 
-def _serve_vllm(prefix: str, weights: str, host: str, port: str, api_key: str | None,
-                extra: list[str] | None = None) -> int:
+def _serve_vllm(
+    prefix: str,
+    weights: str,
+    host: str,
+    port: str,
+    api_key: str | None,
+    extra: list[str] | None = None,
+) -> int:
     """Hand off to vLLM's own OpenAI-compatible server (`vllm serve`, CUDA box only). No reimplemented
     server. `weights` is the model DIR. `vllm serve <model> --host --port [--api-key]` is vLLM's
     canonical serving entry point; --api-key is natively supported (unlike the MLX server)."""
@@ -351,13 +453,19 @@ def _serve_vllm(prefix: str, weights: str, host: str, port: str, api_key: str | 
     if not os.path.isfile(vllm):
         _err(f"{MSG_PREFIX}: vllm not found at {vllm}")
         _err("  the engine (vllm-engine -> vllm) is not installed in this environment")
-        _err("  (vLLM's GPU build is available on linux-64 with CUDA; refused on other platforms).")
+        _err(
+            "  (vLLM's GPU build is available on linux-64 with CUDA; refused on other platforms)."
+        )
         return 1
     argv = [vllm, "serve", weights, "--host", host, "--port", port]
     if api_key:
         argv += ["--api-key", api_key]
-    argv += extra or []  # verbatim native flags after `--` (e.g. --max-model-len, --tensor-parallel-size)
-    _err(f"{MSG_PREFIX}: serving on http://{host}:{port}/v1 (OpenAI-compatible; Ctrl-C to stop)")
+    argv += (
+        extra or []
+    )  # verbatim native flags after `--` (e.g. --max-model-len, --tensor-parallel-size)
+    _err(
+        f"{MSG_PREFIX}: serving on http://{host}:{port}/v1 (OpenAI-compatible; Ctrl-C to stop)"
+    )
     try:
         return subprocess.run(argv).returncode
     except KeyboardInterrupt:

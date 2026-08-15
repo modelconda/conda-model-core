@@ -95,7 +95,9 @@ def _ensure_present(ptr_path: str, prefix: str, model: str) -> str | None:
     if not weights or not (os.path.isfile(weights) or os.path.isdir(weights)):
         _err(f"conda-model: weights for '{model}' are not present:")
         _err(f"  {weights}")
-        _err("  (offline? the pointer is valid but the weights could not be fetched -- re-run online.)")
+        _err(
+            "  (offline? the pointer is valid but the weights could not be fetched -- re-run online.)"
+        )
         return None
     return weights
 
@@ -136,7 +138,9 @@ def _cmd_fetch(prefix: str, models: list[str]) -> int:
         if weights and (os.path.isfile(weights) or os.path.isdir(weights)):
             print(f"conda-model: {model} weights present — {weights}")
         else:
-            _err(f"conda-model: {model} weights could not be fetched (offline? re-run online)")
+            _err(
+                f"conda-model: {model} weights could not be fetched (offline? re-run online)"
+            )
             failed += 1
     return 1 if failed else 0
 
@@ -154,17 +158,27 @@ def _cmd_run(prefix: str, model: str, prompt: str, extra: list[str]) -> int:
     handler = dispatch._run_handler_for(pointer)
     if handler is None:
         engine = pointer.get("engine", "")
-        _err(f"conda-model: '{model}' ({task} on '{engine}') is not wired for this CLI.")
-        _err("  This pixi-side runner covers text-generation (llama.cpp, MLX, vLLM). For ASR/vision")
-        _err("  file inputs or introspection use the conda-model plugin's `conda model` verb.")
+        _err(
+            f"conda-model: '{model}' ({task} on '{engine}') is not wired for this CLI."
+        )
+        _err(
+            "  This pixi-side runner covers text-generation (llama.cpp, MLX, vLLM). For ASR/vision"
+        )
+        _err(
+            "  file inputs or introspection use the conda-model plugin's `conda model` verb."
+        )
         return 1
     if task != "text-generation":
-        _err(f"conda-model: '{model}' is a {task} model -- its file input (--image/--audio) is")
-        _err("  wired only in the conda plugin. Use `conda model run` for this model under conda.")
+        _err(
+            f"conda-model: '{model}' is a {task} model -- its file input (--image/--audio) is"
+        )
+        _err(
+            "  wired only in the conda plugin. Use `conda model run` for this model under conda."
+        )
         return 1
     if not prompt:
         _err(f"conda-model: '{model}' needs a prompt (run is one-shot).")
-        _err(f"  text:   conda-model run  {model} \"your prompt\"")
+        _err(f'  text:   conda-model run  {model} "your prompt"')
         _err(f"  chat:   conda-model chat {model}          (interactive session)")
         return 2
 
@@ -185,12 +199,14 @@ def _cmd_chat(prefix: str, model: str, extra: list[str]) -> int:
     task = pointer.get("task", "text-generation")
     engine = pointer.get("engine", "")
     if task != "text-generation":
-        _err(f"conda-model: '{model}' is a {task} model -- there's no chat mode; use `run`.")
+        _err(
+            f"conda-model: '{model}' is a {task} model -- there's no chat mode; use `run`."
+        )
         return 2
     handler = dispatch._ENGINE_CHAT.get(engine)
     if handler is None:
         _err(f"conda-model: the '{engine}' engine has no interactive REPL.")
-        _err(f"  one-shot:  conda-model run   {model} \"your prompt\"")
+        _err(f'  one-shot:  conda-model run   {model} "your prompt"')
         _err(f"  endpoint:  conda-model serve {model}")
         return 2
 
@@ -200,8 +216,9 @@ def _cmd_chat(prefix: str, model: str, extra: list[str]) -> int:
     return handler(prefix, weights, extra)
 
 
-def _cmd_serve(prefix: str, model: str, host: str, port: str, api_key: str | None,
-               extra: list[str]) -> int:
+def _cmd_serve(
+    prefix: str, model: str, host: str, port: str, api_key: str | None, extra: list[str]
+) -> int:
     """Serve the model over an OpenAI-compatible endpoint via the shared ``_ENGINE_SERVERS`` table."""
     loaded = _load_pointer(prefix, model)
     if loaded is None:
@@ -211,8 +228,12 @@ def _cmd_serve(prefix: str, model: str, host: str, port: str, api_key: str | Non
     engine = pointer.get("engine", "")
     handler = dispatch._ENGINE_SERVERS.get(engine)
     if handler is None:
-        _err(f"conda-model: '{model}' uses the '{engine}' engine, which has no serve path here.")
-        _err("  Serving is wired for llama.cpp (all platforms), MLX (Apple Silicon), and vLLM (CUDA).")
+        _err(
+            f"conda-model: '{model}' uses the '{engine}' engine, which has no serve path here."
+        )
+        _err(
+            "  Serving is wired for llama.cpp (all platforms), MLX (Apple Silicon), and vLLM (CUDA)."
+        )
         return 1
 
     weights = _ensure_present(ptr_path, prefix, model)
@@ -226,14 +247,14 @@ def _split_passthrough(argv: list[str]) -> tuple[list[str], list[str]]:
     verbatim to the engine binary, matching the plugin's ``--`` passthrough convention."""
     if "--" in argv:
         i = argv.index("--")
-        return argv[:i], argv[i + 1:]
+        return argv[:i], argv[i + 1 :]
     return argv, []
 
 
 _USAGE = (
     "usage: conda-model <verb> ...  (verbs: fetch, run, chat, serve, gc)\n"
     "  conda-model fetch [model ...]      prefetch weights now (CI); no args = all installed\n"
-    "  conda-model run   <model> \"prompt\" [-- native-engine-flags]\n"
+    '  conda-model run   <model> "prompt" [-- native-engine-flags]\n'
     "  conda-model chat  <model>          [-- native-engine-flags]\n"
     "  conda-model serve <model> [--host H] [--port P] [--api-key K] [-- flags]\n"
     "  conda-model gc [prefix]            (reclaim unreferenced cached weights)"
@@ -249,12 +270,19 @@ def _parse_serve_opts(tokens: list[str]) -> tuple[str, dict]:
     while i < len(tokens):
         t = tokens[i]
         if t == "--host" and i + 1 < len(tokens):
-            opts["host"] = tokens[i + 1]; i += 2; continue
+            opts["host"] = tokens[i + 1]
+            i += 2
+            continue
         if t == "--port" and i + 1 < len(tokens):
-            opts["port"] = tokens[i + 1]; i += 2; continue
+            opts["port"] = tokens[i + 1]
+            i += 2
+            continue
         if t == "--api-key" and i + 1 < len(tokens):
-            opts["api_key"] = tokens[i + 1]; i += 2; continue
-        rest.append(t); i += 1
+            opts["api_key"] = tokens[i + 1]
+            i += 2
+            continue
+        rest.append(t)
+        i += 1
     model = rest[0] if rest else ""
     return model, opts
 
@@ -273,6 +301,7 @@ def main(argv: list[str] | None = None) -> int:
     # lib/pythonX.Y/site-packages layout, one level short of the env root, so it would reap nothing.
     if verb == "gc":
         from . import gc
+
         return gc._main(argv[1:] or [_self_prefix()])
 
     # `conda-model fetch [model ...]` -> prefetch weights now (CI), no exec. No `--` passthrough: it
@@ -293,7 +322,9 @@ def main(argv: list[str] | None = None) -> int:
         if not model:
             _err("usage: conda-model serve <model> [--host H] [--port P] [--api-key K]")
             return 2
-        return _cmd_serve(prefix, model, opts["host"], opts["port"], opts["api_key"], extra)
+        return _cmd_serve(
+            prefix, model, opts["host"], opts["port"], opts["api_key"], extra
+        )
 
     if not before:
         _err(f"usage: conda-model {verb} <model> ...")

@@ -25,7 +25,6 @@ import shutil
 import sys
 import urllib.request
 
-from . import paths
 from .fetch import _fmt_size, download_to_cache
 
 
@@ -36,7 +35,9 @@ def prefix_from_pointer(pointer_path: str) -> str:
     but not the prefix (the pointer's own location is the authority on which env it belongs to).
     """
     d = os.path.dirname(os.path.abspath(pointer_path))  # .../<id>
-    return os.path.dirname(os.path.dirname(os.path.dirname(d)))  # strip <id>/conda-model/share
+    return os.path.dirname(
+        os.path.dirname(os.path.dirname(d))
+    )  # strip <id>/conda-model/share
 
 
 def resolved_weights_path(pointer: dict, pointer_dir: str) -> str:
@@ -67,8 +68,10 @@ def _download_direct(url: str, out: str) -> None:
             shutil.copyfileobj(resp, fh)
         os.replace(tmp, out)
     except Exception as exc:
-        print(f"conda-model: could not fetch {os.path.basename(out)} ({type(exc).__name__}: {exc})",
-              file=sys.stderr)
+        print(
+            f"conda-model: could not fetch {os.path.basename(out)} ({type(exc).__name__}: {exc})",
+            file=sys.stderr,
+        )
         try:
             os.remove(tmp)
         except OSError:
@@ -111,13 +114,18 @@ def ensure_weights(pointer_path: str | None, prefix: str | None = None) -> str:
         size = int(f.get("size_bytes") or 0)
         mid = pointer.get("model_id", "?")
         size_note = f" ({_fmt_size(size)})" if size else ""
-        print(f"conda-model: fetching {mid} weights — {filename}{size_note}", file=sys.stderr)
+        print(
+            f"conda-model: fetching {mid} weights — {filename}{size_note}",
+            file=sys.stderr,
+        )
         os.makedirs(pointer_dir, exist_ok=True)
         if sha:
             cached = download_to_cache(url, sha, size, prefix, filename)
             if cached:
                 try:
-                    os.link(cached, out)  # hardlink: no extra disk, refcount via st_nlink
+                    os.link(
+                        cached, out
+                    )  # hardlink: no extra disk, refcount via st_nlink
                 except OSError:
                     shutil.copy2(cached, out)  # across filesystems -> copy
         else:
@@ -133,7 +141,10 @@ def _main(argv: list[str]) -> int:
     capture it with a command substitution after the fetch has run.
     """
     if not argv:
-        print("usage: python -m conda_model_runtime.ensure <conda-model.json>", file=sys.stderr)
+        print(
+            "usage: python -m conda_model_runtime.ensure <conda-model.json>",
+            file=sys.stderr,
+        )
         return 2
     print(ensure_weights(argv[0]))
     return 0

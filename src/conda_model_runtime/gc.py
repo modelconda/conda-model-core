@@ -52,7 +52,9 @@ def reap_orphaned_env_weights(prefix: str) -> list[str]:
         if os.path.isfile(os.path.join(model_dir, "conda-model.json")):
             continue  # live install (pointer present) -- do not touch
         try:
-            shutil.rmtree(model_dir)  # orphaned weight residue -> drop the env's hardlink(s)
+            shutil.rmtree(
+                model_dir
+            )  # orphaned weight residue -> drop the env's hardlink(s)
             removed.append(model_dir)
         except OSError:
             continue  # permission / race -> a later sweep catches it

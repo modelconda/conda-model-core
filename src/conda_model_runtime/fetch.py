@@ -52,16 +52,18 @@ def _render_bar(done: int, total: int, elapsed: float = 0.0, width: int = 28) ->
         bar = "#" * filled + "-" * (width - filled)
         eta = _fmt_eta((total - done) / rate) if rate > 0 and done < total else ""
         tail = "   ".join(x for x in (speed, eta) if x)
-        line = (f"  [{bar}] {frac * 100:4.0f}%  {_fmt_size(done)}/{_fmt_size(total)}"
-                + (f"   {tail}" if tail else ""))
+        line = f"  [{bar}] {frac * 100:4.0f}%  {_fmt_size(done)}/{_fmt_size(total)}" + (
+            f"   {tail}" if tail else ""
+        )
     else:  # unknown length -> just show bytes so far (+ speed if known)
         line = f"  {_fmt_size(done)}" + (f"   {speed}" if speed else "")
     sys.stderr.write("\r" + line + "  ")
     sys.stderr.flush()
 
 
-def download_to_cache(url: str, sha256: str, size_bytes: int, prefix: str,
-                      filename: str | None = None) -> str | None:
+def download_to_cache(
+    url: str, sha256: str, size_bytes: int, prefix: str, filename: str | None = None
+) -> str | None:
     """Stream ``url`` into the cache with a live bar; verify sha256; atomic move into place.
 
     Returns the final cache path on success, or ``None`` on any failure (network, sha mismatch) --
@@ -99,16 +101,23 @@ def download_to_cache(url: str, sha256: str, size_bytes: int, prefix: str,
 
         got = h.hexdigest()
         if got != sha256:
-            print(f"conda-model: weights sha256 mismatch (expected {sha256}, got {got}); discarding",
-                  file=sys.stderr)
+            print(
+                f"conda-model: weights sha256 mismatch (expected {sha256}, got {got}); discarding",
+                file=sys.stderr,
+            )
             _quiet_remove(tmp)
             return None
         os.replace(tmp, dest)  # atomic within the cache filesystem
         return dest
-    except Exception as exc:  # network down, timeout, disk -- best-effort, never abort the caller
+    except (
+        Exception
+    ) as exc:  # network down, timeout, disk -- best-effort, never abort the caller
         sys.stderr.write("\n")
         sys.stderr.flush()
-        print(f"conda-model: weights fetch failed ({type(exc).__name__}: {exc})", file=sys.stderr)
+        print(
+            f"conda-model: weights fetch failed ({type(exc).__name__}: {exc})",
+            file=sys.stderr,
+        )
         _quiet_remove(tmp)
         return None
 
