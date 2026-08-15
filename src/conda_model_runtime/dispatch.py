@@ -486,14 +486,14 @@ _ENGINE_RUNNERS = {
     "vllm-engine": _run_vllm,
 }
 
-# Task -> run handler for NON-TEXT modalities. The pointer's `task` field selects the I/O shape:
+# (Task, engine) -> run handler for NON-TEXT modalities. The explicit pair selects the I/O shape:
 # speech-to-text takes an audio file (whisper.cpp); image-text-to-text takes an image + prompt on the
 # SAME llama.cpp engine (its `llama-mtmd-cli` binary). text-to-speech (llama-tts, file-out) is the
 # next slot -- a handler + one line here -- once a TTS model is pinned in the roster. This is what
-# makes the run verb modality-general: text-gen keys on engine, everything else keys on task.
+# makes the run verb modality-general without inferring or replacing the declared engine.
 _TASK_RUNNERS = {
-    "speech-to-text": _run_whispercpp,
-    "image-text-to-text": _run_llamacpp_mtmd,
+    ("speech-to-text", "whispercpp-engine"): _run_whispercpp,
+    ("image-text-to-text", "llamacpp-engine"): _run_llamacpp_mtmd,
 }
 
 # Engine -> INTERACTIVE chat handler (`conda model chat`). Only the text engines with a native REPL
@@ -523,9 +523,17 @@ def _run_handler_for(ptr: dict):
     """Resolve the pointer to a run handler, or None if this model is solve/gate-only here.
 
     Text generation has three engines (llama.cpp, MLX, vLLM) for one task, so it dispatches on
-    `engine`; every other modality dispatches on `task`. Keeping both tables behind one resolver means
-    `_weights_status` and `_cmd_run` agree on exactly what is runnable."""
+    `engine`. Every other modality requires an explicit supported task and engine pair. Keeping both
+    tables behind one resolver means `_weights_status` and `_cmd_run` agree on what is runnable."""
     task = ptr.get("task", "text-generation")
+    engine = ptr.get("engine", "")
     if task == "text-generation":
-        return _ENGINE_RUNNERS.get(ptr.get("engine", ""))
-    return _TASK_RUNNERS.get(task)
+        return _ENGINE_RUNNERS.get(engine)
+    return _TASK_RUNNERS.get((task, engine))
+
+
+def _serve_handler_for(ptr: dict):
+    """Resolve a text-generation server without inferring or changing the engine."""
+    if ptr.get("task", "text-generation") != "text-generation":
+        return None
+    return _ENGINE_SERVERS.get(ptr.get("engine", ""))

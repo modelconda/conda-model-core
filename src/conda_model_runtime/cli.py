@@ -234,14 +234,13 @@ def _cmd_serve(
         return 1
     ptr_path, pointer = loaded
 
+    task = pointer.get("task", "text-generation")
     engine = pointer.get("engine", "")
-    handler = dispatch._ENGINE_SERVERS.get(engine)
+    handler = dispatch._serve_handler_for(pointer)
     if handler is None:
+        _err(f"conda-model: '{model}' ({task} on '{engine}') has no serve path here.")
         _err(
-            f"conda-model: '{model}' uses the '{engine}' engine, which has no serve path here."
-        )
-        _err(
-            "  Serving is wired for llama.cpp (all platforms), MLX (Apple Silicon), and vLLM (CUDA)."
+            "  Serving is text-generation only and is wired for llama.cpp, MLX, and vLLM."
         )
         return 1
 

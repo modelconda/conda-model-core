@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "conda-model-runtime"
 version = "0.1.0"
 description = "Conda-free weight materialization for conda-model packages (works under conda, mamba, pixi)"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 # Zero third-party dependencies on purpose: stdlib urllib only, so this package installs anywhere and
 # stays a pure, per-model-agnostic MECHANISM. All fetch POLICY lives in each model's conda-model.json.
 dependencies = []
