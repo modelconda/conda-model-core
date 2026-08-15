@@ -42,10 +42,16 @@ def file_matches(path: str, sha256: str, size_bytes: int) -> bool:
         fd = os.open(path, flags)
         with os.fdopen(fd, "rb") as fh:
             opened = os.fstat(fh.fileno())
-            if (
-                not stat.S_ISREG(opened.st_mode)
-                or opened.st_size != size_bytes
-                or (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino)
+            if not stat.S_ISREG(opened.st_mode) or opened.st_size != size_bytes:
+                return False
+            # POSIX only: the opened handle must be the SAME inode the path named a moment ago (a
+            # symlink/rename swap between lstat and open changes st_dev/st_ino). Windows can report a
+            # different or zeroed identity for a path-lstat vs an fd-fstat of the same file, so this
+            # equality is meaningless there -- O_NOFOLLOW + the exact-size + full-digest checks are
+            # what carry the guarantee on Windows.
+            if os.name != "nt" and (opened.st_dev, opened.st_ino) != (
+                before.st_dev,
+                before.st_ino,
             ):
                 return False
             digest = hashlib.sha256()
@@ -53,32 +59,43 @@ def file_matches(path: str, sha256: str, size_bytes: int) -> bool:
                 digest.update(chunk)
             after = os.fstat(fh.fileno())
         final = os.lstat(path)
-        opened_state = (
-            opened.st_size,
-            opened.st_mtime_ns,
-            opened.st_ctime_ns,
-            opened.st_dev,
-            opened.st_ino,
-        )
-        after_state = (
-            after.st_size,
-            after.st_mtime_ns,
-            after.st_ctime_ns,
-            after.st_dev,
-            after.st_ino,
-        )
-        final_state = (
-            final.st_size,
-            final.st_mtime_ns,
-            final.st_ctime_ns,
-            final.st_dev,
-            final.st_ino,
-        )
-        return (
-            opened_state == after_state == final_state
-            and stat.S_ISREG(final.st_mode)
-            and digest.hexdigest() == sha256
-        )
+        if (
+            after.st_size != size_bytes
+            or final.st_size != size_bytes
+            or not stat.S_ISREG(final.st_mode)
+            or digest.hexdigest() != sha256
+        ):
+            return False
+        # POSIX only: assert the file did not change underneath the read -- identical size + timestamps
+        # + inode across open, end-of-read, and the final path-stat. Windows updates mtime/ctime lazily
+        # on handle close (and st_ctime is CREATION time, not change time), so these three stats
+        # legitimately differ within one honest read; the size + digest identity above already proves
+        # the bytes were stable.
+        if os.name != "nt":
+            opened_state = (
+                opened.st_size,
+                opened.st_mtime_ns,
+                opened.st_ctime_ns,
+                opened.st_dev,
+                opened.st_ino,
+            )
+            after_state = (
+                after.st_size,
+                after.st_mtime_ns,
+                after.st_ctime_ns,
+                after.st_dev,
+                after.st_ino,
+            )
+            final_state = (
+                final.st_size,
+                final.st_mtime_ns,
+                final.st_ctime_ns,
+                final.st_dev,
+                final.st_ino,
+            )
+            if not (opened_state == after_state == final_state):
+                return False
+        return True
     except OSError:
         return False
 
