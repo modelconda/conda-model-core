@@ -34,7 +34,6 @@ cross-manager piece -- is identical on both sides (``ensure_weights``).
 from __future__ import annotations
 
 import glob
-import json
 import os
 import sys
 
@@ -67,6 +66,11 @@ def _load_pointer(prefix: str, model: str) -> tuple[str, dict] | None:
     The on-disk directory name is the canonical model id (what ``run <name>`` keys on), matching the
     plugin's ``_load_pointers``. Returns None (with a helpful listing) if the model is not installed.
     """
+    try:
+        ensure.validate_path_component(model, "model name")
+    except ensure.PointerValidationError as exc:
+        _err(f"conda-model: invalid model name {model!r}: {exc}")
+        return None
     base = os.path.join(prefix, "share", "conda-model")
     ptr_path = os.path.join(base, model, "conda-model.json")
     if not os.path.isfile(ptr_path):
@@ -81,8 +85,12 @@ def _load_pointer(prefix: str, model: str) -> tuple[str, dict] | None:
             _err("  no models are installed in this environment")
         return None
     try:
-        with open(ptr_path) as fh:
-            return ptr_path, json.load(fh)
+        pointer = ensure.load_pointer(ptr_path)
+        if pointer["model_id"] != model:
+            raise ensure.PointerValidationError(
+                "model_id does not match the installed model directory"
+            )
+        return ptr_path, pointer
     except (OSError, ValueError) as exc:
         _err(f"conda-model: could not read pointer {ptr_path} ({exc})")
         return None
