@@ -31,6 +31,32 @@ def _err(msg: str) -> None:
     print(msg, file=sys.stderr)
 
 
+def _executable(prefix: str, name: str) -> str | None:
+    """Find an engine executable in a conda prefix on every supported platform."""
+    directories = (
+        (
+            ("Library", "bin"),
+            ("Scripts",),
+            ("bin",),
+        )
+        if os.name == "nt"
+        else (("bin",), ("Library", "bin"), ("Scripts",))
+    )
+    suffixes = (".exe", ".bat", ".cmd", "") if os.name == "nt" else ("", ".exe")
+    for parts in directories:
+        for suffix in suffixes:
+            candidate = os.path.join(prefix, *parts, f"{name}{suffix}")
+            if os.path.isfile(candidate):
+                return candidate
+    return None
+
+
+def _python_executable(prefix: str) -> str | None:
+    """Find the prefix's Python, including the Windows prefix-root layout."""
+    root_python = os.path.join(prefix, "python.exe")
+    return root_python if os.path.isfile(root_python) else _executable(prefix, "python")
+
+
 def _strip_llama_cli_banner(out: str, prompt: str) -> str:
     """Return only the generated text from llama-cli's one-shot stdout.
 
@@ -73,11 +99,10 @@ def _run_llamacpp(
     ``extra`` = user's post-`--` native flags, appended so they reach the llama.cpp binary.
     """
     extra = extra or []
-    bindir = os.path.join(prefix, "bin")
-    llama_run = os.path.join(bindir, "llama-run")
-    llama_cli = os.path.join(bindir, "llama-cli")
+    llama_run = _executable(prefix, "llama-run")
+    llama_cli = _executable(prefix, "llama-cli")
 
-    if os.path.isfile(llama_run):
+    if llama_run:
         # llama-run: positional `<weights> <prompt>`, already prints only the generated text. It would
         # await interactive turns unless stdin is at EOF, so feed /dev/null for a clean one-shot.
         argv = [llama_run, weights, prompt, *extra]
@@ -87,9 +112,9 @@ def _run_llamacpp(
             _err(f"{MSG_PREFIX}: failed to exec llama-run: {exc}")
             return 1
 
-    if not os.path.isfile(llama_cli):
+    if not llama_cli:
         _err(
-            f"{MSG_PREFIX}: no llama.cpp runner found in {bindir} (looked for llama-run, llama-cli)"
+            f"{MSG_PREFIX}: no llama.cpp runner found in {prefix} (looked for llama-run, llama-cli)"
         )
         _err(
             "  the engine (llamacpp-engine -> llama.cpp) is not installed in this environment."
@@ -135,18 +160,13 @@ def _chat_llamacpp(prefix: str, weights: str, extra: list[str] | None = None) ->
     ``llama-run`` (older builds), fall back to ``llama-cli -m`` (newer builds, native conversation UI).
     ``extra`` = user's post-`--` native flags, appended verbatim."""
     extra = extra or []
-    bindir = os.path.join(prefix, "bin")
-    llama_run = os.path.join(bindir, "llama-run")
-    llama_cli = os.path.join(bindir, "llama-cli")
-    base = (
-        [llama_run, weights]
-        if os.path.isfile(llama_run)
-        else [llama_cli, "-m", weights]
-    )
+    llama_run = _executable(prefix, "llama-run")
+    llama_cli = _executable(prefix, "llama-cli")
+    base = [llama_run, weights] if llama_run else [llama_cli, "-m", weights]
     argv = [*base, *extra]
-    if not os.path.isfile(argv[0]):
+    if not argv[0]:
         _err(
-            f"{MSG_PREFIX}: no llama.cpp runner found in {bindir} (looked for llama-run, llama-cli)"
+            f"{MSG_PREFIX}: no llama.cpp runner found in {prefix} (looked for llama-run, llama-cli)"
         )
         _err(
             "  the engine (llamacpp-engine -> llama.cpp) is not installed in this environment."
@@ -171,10 +191,9 @@ def _run_mlx(
     (safetensors + tokenizer/config), loaded with ``--model <dir>``. No reimplemented inference --
     same hand-off shape as llama.cpp. Interactive chat is ``_chat_mlx`` (``mlx_lm.chat``); this path
     always has a prompt (``_cmd_run`` guards). ``extra`` = user's post-`--` native flags, appended."""
-    bindir = os.path.join(prefix, "bin")
-    mlx_gen = os.path.join(bindir, "mlx_lm.generate")
-    if not os.path.isfile(mlx_gen):
-        _err(f"{MSG_PREFIX}: mlx_lm.generate not found at {mlx_gen}")
+    mlx_gen = _executable(prefix, "mlx_lm.generate")
+    if not mlx_gen:
+        _err(f"{MSG_PREFIX}: mlx_lm.generate not found in {prefix}")
         _err(
             "  the engine (mlx-engine -> mlx-lm) is not installed in this environment (Apple Silicon only)."
         )
@@ -194,10 +213,9 @@ def _chat_mlx(prefix: str, weights: str, extra: list[str] | None = None) -> int:
     sentinel), so that loaded the model then blocked forever awaiting an EOF that never comes on a
     TTY -- the "hangs with no chat interface" bug (fixed 2026-08-06). mlx_lm has no stdin-prompt
     convention, so interactive mode needs the dedicated chat REPL."""
-    bindir = os.path.join(prefix, "bin")
-    mlx_chat = os.path.join(bindir, "mlx_lm.chat")
-    if not os.path.isfile(mlx_chat):
-        _err(f"{MSG_PREFIX}: mlx_lm.chat not found at {mlx_chat}")
+    mlx_chat = _executable(prefix, "mlx_lm.chat")
+    if not mlx_chat:
+        _err(f"{MSG_PREFIX}: mlx_lm.chat not found in {prefix}")
         _err(
             "  the engine (mlx-engine -> mlx-lm) is not installed in this environment (Apple Silicon only)."
         )
@@ -231,10 +249,10 @@ def _run_vllm(
     NOTE: unverifiable on non-CUDA hosts (vLLM is CUDA-only); the argv/driver is asserted by tests,
     the actual generation runs on a GPU box.
     """
-    py = os.path.join(prefix, "bin", "python")
-    if not os.path.isfile(py):
+    py = _python_executable(prefix)
+    if not py:
         _err(
-            f"{MSG_PREFIX}: python not found at {py} (the '{prefix}' env is incomplete)."
+            f"{MSG_PREFIX}: python not found in {prefix} (the environment is incomplete)."
         )
         return 1
     if extra:
@@ -275,13 +293,9 @@ def _run_whispercpp(
     whisper.cpp renamed its one-shot binary `main` -> `whisper-cli`; we prefer the new name, fall back
     to `main`.
     """
-    bindir = os.path.join(prefix, "bin")
-    whisper = os.path.join(bindir, "whisper-cli")
-    if not os.path.isfile(whisper):
-        legacy = os.path.join(bindir, "main")
-        whisper = legacy if os.path.isfile(legacy) else whisper
-    if not os.path.isfile(whisper):
-        _err(f"{MSG_PREFIX}: whisper-cli not found in {bindir}")
+    whisper = _executable(prefix, "whisper-cli") or _executable(prefix, "main")
+    if not whisper:
+        _err(f"{MSG_PREFIX}: whisper-cli not found in {prefix}")
         _err(
             "  the engine (whispercpp-engine -> whisper.cpp) is not installed in this environment."
         )
@@ -329,10 +343,9 @@ def _run_llamacpp_mtmd(
     load a vision model). `image` is the image file (supplied via `--image`, presence-guarded by
     `_cmd_run`); `prompt` is the optional accompanying text (default to a generic 'describe').
     """
-    bindir = os.path.join(prefix, "bin")
-    mtmd = os.path.join(bindir, "llama-mtmd-cli")
-    if not os.path.isfile(mtmd):
-        _err(f"{MSG_PREFIX}: llama-mtmd-cli not found in {bindir}")
+    mtmd = _executable(prefix, "llama-mtmd-cli")
+    if not mtmd:
+        _err(f"{MSG_PREFIX}: llama-mtmd-cli not found in {prefix}")
         _err(
             "  the engine (llamacpp-engine -> llama.cpp) is installed but ships no multimodal binary;"
         )
@@ -379,9 +392,9 @@ def _serve_llamacpp(
     extra: list[str] | None = None,
 ) -> int:
     """Hand off to llama.cpp's own OpenAI-compatible server (`llama-server`). No reimplemented server."""
-    llama_server = os.path.join(prefix, "bin", "llama-server")
-    if not os.path.isfile(llama_server):
-        _err(f"{MSG_PREFIX}: llama-server not found at {llama_server}")
+    llama_server = _executable(prefix, "llama-server")
+    if not llama_server:
+        _err(f"{MSG_PREFIX}: llama-server not found in {prefix}")
         _err(
             "  the engine (llamacpp-engine -> llama.cpp) is not installed in this environment."
         )
@@ -411,9 +424,9 @@ def _serve_mlx(
     extra: list[str] | None = None,
 ) -> int:
     """Hand off to Apple MLX's own OpenAI-compatible server (`mlx_lm.server`, osx-arm64)."""
-    mlx_server = os.path.join(prefix, "bin", "mlx_lm.server")
-    if not os.path.isfile(mlx_server):
-        _err(f"{MSG_PREFIX}: mlx_lm.server not found at {mlx_server}")
+    mlx_server = _executable(prefix, "mlx_lm.server")
+    if not mlx_server:
+        _err(f"{MSG_PREFIX}: mlx_lm.server not found in {prefix}")
         _err(
             "  the engine (mlx-engine -> mlx-lm) is not installed in this environment (Apple Silicon only)."
         )
@@ -449,9 +462,9 @@ def _serve_vllm(
     """Hand off to vLLM's own OpenAI-compatible server (`vllm serve`, CUDA box only). No reimplemented
     server. `weights` is the model DIR. `vllm serve <model> --host --port [--api-key]` is vLLM's
     canonical serving entry point; --api-key is natively supported (unlike the MLX server)."""
-    vllm = os.path.join(prefix, "bin", "vllm")
-    if not os.path.isfile(vllm):
-        _err(f"{MSG_PREFIX}: vllm not found at {vllm}")
+    vllm = _executable(prefix, "vllm")
+    if not vllm:
+        _err(f"{MSG_PREFIX}: vllm not found in {prefix}")
         _err("  the engine (vllm-engine -> vllm) is not installed in this environment")
         _err(
             "  (vLLM's GPU build is available on linux-64 with CUDA; refused on other platforms)."

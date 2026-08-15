@@ -1,9 +1,9 @@
 """``conda-model`` -- the pixi-side (activation-independent) run/chat/serve verb.
 
 conda users get ``conda model run|chat|serve`` from the plugin. pixi runs no conda plugin, so this
-``$PREFIX/bin/conda-model`` script is the equivalent entry point under pixi. It mirrors the plugin
-verb-for-verb so a ``pixi.toml`` task alias (``model = "conda-model"``) reads exactly like the
-conda side::
+``conda-model`` console script is the portable entry point under pixi. Its fetch, run, chat, and
+serve verbs use the same runtime handlers as the plugin. A ``pixi.toml`` task alias
+(``model = "conda-model"``) therefore reads like the conda side::
 
     pixi run model fetch [model ...]           # prefetch weights now (CI); no args = all installed
     pixi run model run   <model> "prompt"     # one-shot inference
@@ -11,14 +11,13 @@ conda side::
     pixi run model serve <model>               # OpenAI-compatible HTTP endpoint
     pixi run model gc                          # reclaim unreferenced cached weights (pixi has no hook)
 
-Mechanism, shared with the plugin so it cannot drift:
+Mechanism for the overlapping verbs:
 
-  1. derive the env PREFIX from this script's OWN location (``<prefix>/bin/conda-model``) -- NOT
-     from PATH or CONDA_PREFIX, so it works whether or not any env is "activated" (pixi does not
-     activate in the conda sense; the wrapper passes the resolved prefix via ``CONDA_MODEL_PREFIX``);
+  1. derive the env PREFIX from this console script's OWN location -- NOT from PATH or CONDA_PREFIX,
+     so it works whether or not any env is "activated".
   2. read the model's per-env ``conda-model.json`` pointer (laid down as package content);
   3. call ``ensure_weights`` -- lazy, check-first materialization on first use;
-  4. hand off via ``conda_model_runtime.dispatch`` to the engine's OWN binary at ``<prefix>/bin/``.
+  4. hand off via ``conda_model_runtime.dispatch`` to the engine's OWN binary in the prefix.
 
 Step 4 is THE SAME code the plugin's ``conda model`` verb uses (``dispatch``), so run/chat/serve
 behave identically on both sides -- including the llama-cli banner strip and the MLX chat REPL.
@@ -49,11 +48,11 @@ def _err(msg: str) -> None:
 
 
 def _self_prefix() -> str:
-    """The env prefix. The ``conda-model`` wrapper resolves it from its own ``<prefix>/bin/``
-    location and passes it via ``CONDA_MODEL_PREFIX`` -- authoritative, and necessary because under
-    ``python -m`` ``sys.argv[0]`` is the module file (inside site-packages), NOT the bin script, so
-    walking up from argv would land in ``site-packages``. Fall back to the argv walk for a direct
-    ``python cli.py`` invocation (where argv[0] IS a bin-adjacent path)."""
+    """Return the prefix containing the generated console script.
+
+    ``CONDA_MODEL_PREFIX`` remains an explicit override for embedding. Normal console scripts live
+    in ``<prefix>/bin`` on POSIX and ``<prefix>/Scripts`` on Windows, so one parent walk is enough.
+    """
     env_prefix = os.environ.get("CONDA_MODEL_PREFIX")
     if env_prefix:
         return env_prefix
@@ -299,6 +298,9 @@ def _parse_serve_opts(tokens: list[str]) -> tuple[str, dict]:
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] in ("-h", "--help"):
+        print(_USAGE)
+        return 0
     if not argv:
         _err(_USAGE)
         return 2
