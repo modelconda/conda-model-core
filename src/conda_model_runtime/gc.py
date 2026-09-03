@@ -42,19 +42,27 @@ _OWNERSHIP_RECEIPT = re.compile(
 )
 
 
-def _load_ownership_receipt(path: str) -> dict | None:
-    """Read one small regular ownership receipt without following a replacement link."""
+def _load_regular_json(
+    path: str, *, max_size: int | None = None, check_identity: bool = True
+) -> object | None:
+    """Read JSON from a regular file, optionally checking replacement identity."""
     try:
         before = os.lstat(path)
-        if not stat.S_ISREG(before.st_mode) or before.st_size > 4096:
+        if not stat.S_ISREG(before.st_mode) or (
+            max_size is not None and before.st_size > max_size
+        ):
             return None
         with open(path, encoding="utf-8") as fh:
-            opened = os.fstat(fh.fileno())
-            if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
+            if check_identity and not os.path.samestat(before, os.fstat(fh.fileno())):
                 return None
-            receipt = json.load(fh)
+            return json.load(fh)
     except (OSError, UnicodeError, json.JSONDecodeError, RecursionError):
         return None
+
+
+def _load_ownership_receipt(path: str) -> dict | None:
+    """Read one small regular ownership receipt without following a replacement link."""
+    receipt = _load_regular_json(path, max_size=4096)
     if (
         not isinstance(receipt, dict)
         or type(receipt.get("schema_version")) is not int
@@ -76,6 +84,40 @@ def _load_ownership_receipt(path: str) -> dict | None:
     return receipt
 
 
+def _normalize_prefix_path(path: str) -> str:
+    """Normalize one prefix-relative package path for the current platform."""
+    return os.path.normcase(
+        os.path.normpath(path.replace("\\", os.sep).replace("/", os.sep))
+    )
+
+
+def _package_owned_paths(prefix: str) -> set[str] | None:
+    """Return paths tracked by installed packages, or ``None`` when ownership is unknown."""
+    metadata_dir = os.path.join(prefix, "conda-meta")
+    try:
+        names = os.listdir(metadata_dir)
+    except FileNotFoundError:
+        return set()
+    except OSError:
+        return None
+
+    owned: set[str] = set()
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        record_path = os.path.join(metadata_dir, name)
+        record = _load_regular_json(record_path, check_identity=os.name != "nt")
+        if record is None:
+            return None
+        files = record.get("files") if isinstance(record, dict) else None
+        if not isinstance(files, list) or any(
+            not isinstance(path, str) for path in files
+        ):
+            return None
+        owned.update(_normalize_prefix_path(path) for path in files)
+    return owned
+
+
 def reap_orphaned_env_weights(prefix: str) -> list[str]:
     """Remove orphan files proved to have been created by the runtime.
 
@@ -85,6 +127,8 @@ def reap_orphaned_env_weights(prefix: str) -> list[str]:
     Returns the directories removed after their runtime-owned files were reaped.
     """
     cache = paths.cache_dir(prefix)
+    package_owned: set[str] | None = set()
+    package_ownership_loaded = False
     cache_inodes: set[tuple[int, int]] = set()
     if paths.cache_is_owned_path(cache):
         try:
@@ -118,10 +162,14 @@ def reap_orphaned_env_weights(prefix: str) -> list[str]:
         pointer = os.path.join(model_dir, "conda-model.json")
         if os.path.lexists(pointer):
             continue
+        if not package_ownership_loaded:
+            package_owned = _package_owned_paths(prefix)
+            package_ownership_loaded = True
         try:
             filenames = os.listdir(model_dir)
         except OSError:
             continue
+        # Process receipts first so hardlink cleanup cannot strand one.
         for filename in filenames:
             if not _OWNERSHIP_RECEIPT.fullmatch(filename):
                 continue
@@ -130,7 +178,21 @@ def reap_orphaned_env_weights(prefix: str) -> list[str]:
             if receipt is None:
                 continue
             owned_path = os.path.join(model_dir, receipt["filename"])
+            relative_path = _normalize_prefix_path(os.path.relpath(owned_path, prefix))
+            receipt_relative_path = _normalize_prefix_path(
+                os.path.relpath(receipt_path, prefix)
+            )
             try:
+                if package_owned is None:
+                    continue
+                if relative_path in package_owned:
+                    if (
+                        receipt_relative_path not in package_owned
+                        and os.path.lexists(owned_path)
+                        and not os.path.lexists(pointer)
+                    ):
+                        os.remove(receipt_path)
+                    continue
                 if file_matches(
                     owned_path, receipt["sha256"], receipt["size_bytes"]
                 ) and not os.path.lexists(pointer):
@@ -140,16 +202,22 @@ def reap_orphaned_env_weights(prefix: str) -> list[str]:
                 continue
         for filename in filenames:
             path = os.path.join(model_dir, filename)
+            relative_path = _normalize_prefix_path(os.path.relpath(path, prefix))
             try:
                 entry = os.lstat(path)
                 if (
-                    not os.path.lexists(pointer)
+                    package_owned is not None
+                    and relative_path not in package_owned
+                    and not os.path.lexists(pointer)
                     and stat.S_ISREG(entry.st_mode)
                     and (entry.st_dev, entry.st_ino) in cache_inodes
                 ):
                     os.remove(path)
             except OSError:
                 continue
+        model_relative_path = _normalize_prefix_path(os.path.relpath(model_dir, prefix))
+        if package_owned is None or model_relative_path in package_owned:
+            continue
         try:
             os.rmdir(model_dir)
             removed.append(model_dir)
