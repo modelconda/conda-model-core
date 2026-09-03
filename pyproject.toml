@@ -13,7 +13,7 @@ dependencies = []
 
 [project.scripts]
 # The portable run verb. The generated console script supplies native POSIX and Windows launchers.
-conda-model = "conda_model_runtime.cli:main"
+cm = "conda_model_runtime.cli:main"
 
 [tool.setuptools]
 packages = ["conda_model_runtime"]

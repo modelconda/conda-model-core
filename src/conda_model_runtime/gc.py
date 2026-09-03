@@ -323,24 +323,24 @@ def _main(argv: list[str]) -> int:
     env_only = bool(argv and argv[0] == "--env-only")
     if env_only:
         if len(argv) > 2:
-            print("usage: conda-model gc [--env-only] [prefix]", file=sys.stderr)
+            print("usage: cm gc [--env-only] [prefix]", file=sys.stderr)
             return 2
         prefix = argv[1] if len(argv) == 2 else _self_prefix()
         reap_orphaned_env_weights(prefix)
         return 0
     if len(argv) > 1:
-        print("usage: conda-model gc [--env-only] [prefix]", file=sys.stderr)
+        print("usage: cm gc [--env-only] [prefix]", file=sys.stderr)
         return 2
     prefix = argv[0] if argv else _self_prefix()
     cache = paths.cache_dir(prefix)
     reclaimed = sweep(prefix)
     if os.path.lexists(cache) and not paths.cache_is_owned_path(cache):
-        print(f"conda-model: refusing to clean unowned cache {cache}", file=sys.stderr)
+        print(f"cm: refusing to clean unowned cache {cache}", file=sys.stderr)
         return 1
     for path in reclaimed:
-        print(f"conda-model: reclaimed unreferenced cached weights {path}")
+        print(f"cm: reclaimed unreferenced cached weights {path}")
     if not reclaimed:
-        print("conda-model: nothing to reclaim (no unreferenced cache entries)")
+        print("cm: nothing to reclaim (no unreferenced cache entries)")
     return 0
 
 

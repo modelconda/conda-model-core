@@ -18,7 +18,7 @@ metadata.
   * ensure.py  -- ensure_weights(pointer): idempotent, check-first, lazy materialization on RUN
   * exceptions.py -- public pointer and materialization errors
   * gc.py      -- manual cache reclaim for managers that run no uninstall hook (e.g. pixi)
-  * cli.py     -- ``conda-model``: the pixi-side run verb ($PREFIX/bin resolver)
+  * cli.py     -- ``cm``: the manager-neutral run verb ($PREFIX/bin resolver)
 """
 
 from __future__ import annotations

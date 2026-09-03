@@ -1,9 +1,9 @@
-"""``conda-model`` -- the pixi-side (activation-independent) run/chat/serve verb.
+"""``cm`` -- the manager-neutral, activation-independent run/chat/serve verb.
 
-conda users get ``conda model run|chat|serve`` from the plugin. pixi runs no conda plugin, so this
-``conda-model`` console script is the portable entry point under pixi. Its fetch, run, chat, and
-serve verbs use the same runtime handlers as the plugin. A ``pixi.toml`` task alias
-(``model = "conda-model"``) therefore reads like the conda side::
+conda users get ``conda model run|chat|serve`` from the plugin. Other package managers load no conda
+plugin, so this ``cm`` console script is their portable entry point. Its fetch, run, chat, and serve
+verbs use the same runtime handlers as the plugin. A ``pixi.toml`` task alias
+(``model = "cm"``) therefore reads like the conda side::
 
     pixi run model fetch [model ...]           # prefetch weights now (CI); no args = all installed
     pixi run model run   <model> "prompt"     # one-shot inference
@@ -39,8 +39,8 @@ import sys
 from . import dispatch, ensure
 from .exceptions import ModelMaterializationError, PointerValidationError
 
-# Diagnostics from the shared handlers should name the verb the pixi user typed.
-dispatch.MSG_PREFIX = "conda-model"
+# Diagnostics from the shared handlers should name the command the user typed.
+dispatch.MSG_PREFIX = "cm"
 
 
 def _err(msg: str) -> None:
@@ -69,12 +69,12 @@ def _load_pointer(prefix: str, model: str) -> tuple[str, dict] | None:
     try:
         ensure.validate_path_component(model, "model name")
     except ensure.PointerValidationError as exc:
-        _err(f"conda-model: invalid model name {model!r}: {exc}")
+        _err(f"cm: invalid model name {model!r}: {exc}")
         return None
     base = os.path.join(prefix, "share", "conda-model")
     ptr_path = os.path.join(base, model, "conda-model.json")
     if not os.path.isfile(ptr_path):
-        _err(f"conda-model: no installed model named '{model}' in {prefix}")
+        _err(f"cm: no installed model named '{model}' in {prefix}")
         installed = sorted(
             os.path.basename(os.path.dirname(p))
             for p in glob.glob(os.path.join(base, "*", "conda-model.json"))
@@ -92,20 +92,20 @@ def _load_pointer(prefix: str, model: str) -> tuple[str, dict] | None:
             )
         return ptr_path, pointer
     except (OSError, ValueError) as exc:
-        _err(f"conda-model: could not read pointer {ptr_path} ({exc})")
+        _err(f"cm: could not read pointer {ptr_path} ({exc})")
         return None
 
 
 def _ensure_present(ptr_path: str, prefix: str, model: str) -> str | None:
     """Return fully verified weights, or render one materialization failure."""
     try:
-        return ensure.ensure_weights(ptr_path, prefix)
+        return ensure.ensure_weights(ptr_path, prefix, progress_prefix="cm")
     except (
         PointerValidationError,
         ModelMaterializationError,
         OSError,
     ) as exc:
-        _err(f"conda-model: failed to materialize weights for '{model}': {exc}")
+        _err(f"cm: failed to materialize weights for '{model}': {exc}")
         return None
 
 
@@ -128,7 +128,7 @@ def _cmd_fetch(prefix: str, models: list[str]) -> int:
     be made present, so a CI step fails loudly rather than deferring the failure to run time."""
     targets = models or _installed_models(prefix)
     if not targets:
-        _err(f"conda-model: no models installed in {prefix}")
+        _err(f"cm: no models installed in {prefix}")
         _err("  install one first, e.g.:  pixi add qwen2.5-0.5b-gguf")
         return 0
     failed = 0
@@ -139,11 +139,11 @@ def _cmd_fetch(prefix: str, models: list[str]) -> int:
             continue
         ptr_path, pointer = loaded
         if not (pointer.get("files") or []):
-            print(f"conda-model: {model} is gate/solve-only — no weights to fetch")
+            print(f"cm: {model} is gate/solve-only — no weights to fetch")
             continue
         weights = _ensure_present(ptr_path, prefix, model)
         if weights is not None:
-            print(f"conda-model: {model} weights present — {weights}")
+            print(f"cm: {model} weights present — {weights}")
         else:
             failed += 1
     return 1 if failed else 0
@@ -162,34 +162,30 @@ def _cmd_run(prefix: str, model: str, prompt: str, extra: list[str]) -> int:
     handler = dispatch._run_handler_for(pointer)
     if handler is None:
         engine = pointer.get("engine", "")
+        _err(f"cm: '{model}' ({task} on '{engine}') is not wired for this CLI.")
         _err(
-            f"conda-model: '{model}' ({task} on '{engine}') is not wired for this CLI."
-        )
-        _err(
-            "  This pixi-side runner covers text-generation (llama.cpp, MLX, vLLM). For ASR/vision"
+            "  This manager-neutral runner covers text-generation (llama.cpp, MLX, vLLM). For ASR/vision"
         )
         _err(
             "  file inputs or introspection use the conda-model plugin's `conda model` verb."
         )
         return 1
     if task != "text-generation":
-        _err(
-            f"conda-model: '{model}' is a {task} model -- its file input (--image/--audio) is"
-        )
+        _err(f"cm: '{model}' is a {task} model -- its file input (--image/--audio) is")
         _err(
             "  wired only in the conda plugin. Use `conda model run` for this model under conda."
         )
         return 1
     if not prompt:
-        _err(f"conda-model: '{model}' needs a prompt (run is one-shot).")
-        _err(f'  text:   conda-model run  {model} "your prompt"')
-        _err(f"  chat:   conda-model chat {model}          (interactive session)")
+        _err(f"cm: '{model}' needs a prompt (run is one-shot).")
+        _err(f'  text:   cm run  {model} "your prompt"')
+        _err(f"  chat:   cm chat {model}          (interactive session)")
         return 2
 
     weights = _ensure_present(ptr_path, prefix, model)
     if not weights:
         if weights is not None:
-            _err(f"conda-model: model '{model}' declares no runnable weights")
+            _err(f"cm: model '{model}' declares no runnable weights")
         return 1
     return handler(prefix, weights, prompt, extra)
 
@@ -205,21 +201,19 @@ def _cmd_chat(prefix: str, model: str, extra: list[str]) -> int:
     task = pointer.get("task", "text-generation")
     engine = pointer.get("engine", "")
     if task != "text-generation":
-        _err(
-            f"conda-model: '{model}' is a {task} model -- there's no chat mode; use `run`."
-        )
+        _err(f"cm: '{model}' is a {task} model -- there's no chat mode. Use `run`.")
         return 2
     handler = dispatch._ENGINE_CHAT.get(engine)
     if handler is None:
-        _err(f"conda-model: the '{engine}' engine has no interactive REPL.")
-        _err(f'  one-shot:  conda-model run   {model} "your prompt"')
-        _err(f"  endpoint:  conda-model serve {model}")
+        _err(f"cm: the '{engine}' engine has no interactive REPL.")
+        _err(f'  one-shot:  cm run   {model} "your prompt"')
+        _err(f"  endpoint:  cm serve {model}")
         return 2
 
     weights = _ensure_present(ptr_path, prefix, model)
     if not weights:
         if weights is not None:
-            _err(f"conda-model: model '{model}' declares no runnable weights")
+            _err(f"cm: model '{model}' declares no runnable weights")
         return 1
     return handler(prefix, weights, extra)
 
@@ -237,7 +231,7 @@ def _cmd_serve(
     engine = pointer.get("engine", "")
     handler = dispatch._serve_handler_for(pointer)
     if handler is None:
-        _err(f"conda-model: '{model}' ({task} on '{engine}') has no serve path here.")
+        _err(f"cm: '{model}' ({task} on '{engine}') has no serve path here.")
         _err(
             "  Serving is text-generation only and is wired for llama.cpp, MLX, and vLLM."
         )
@@ -246,7 +240,7 @@ def _cmd_serve(
     weights = _ensure_present(ptr_path, prefix, model)
     if not weights:
         if weights is not None:
-            _err(f"conda-model: model '{model}' declares no runnable weights")
+            _err(f"cm: model '{model}' declares no runnable weights")
         return 1
     return handler(prefix, weights, host, port, api_key, extra)
 
@@ -261,12 +255,12 @@ def _split_passthrough(argv: list[str]) -> tuple[list[str], list[str]]:
 
 
 _USAGE = (
-    "usage: conda-model <verb> ...  (verbs: fetch, run, chat, serve, gc)\n"
-    "  conda-model fetch [model ...]      prefetch weights now (CI); no args = all installed\n"
-    '  conda-model run   <model> "prompt" [-- native-engine-flags]\n'
-    "  conda-model chat  <model>          [-- native-engine-flags]\n"
-    "  conda-model serve <model> [--host H] [--port P] [--api-key K] [-- flags]\n"
-    "  conda-model gc [prefix]            (reclaim unreferenced cached weights)"
+    "usage: cm <verb> ...  (verbs: fetch, run, chat, serve, gc)\n"
+    "  cm fetch [model ...]      prefetch weights now (CI), no args = all installed\n"
+    '  cm run   <model> "prompt" [-- native-engine-flags]\n'
+    "  cm chat  <model>          [-- native-engine-flags]\n"
+    "  cm serve <model> [--host H] [--port P] [--api-key K] [-- flags]\n"
+    "  cm gc [prefix]            (reclaim unreferenced cached weights)"
 )
 
 
@@ -307,7 +301,7 @@ def main(argv: list[str] | None = None) -> int:
 
     verb = argv[0]
 
-    # `conda-model gc [prefix]` -> manual cache reclaim (pixi has no uninstall hook).
+    # `cm gc [prefix]` -> manual cache reclaim (pixi has no uninstall hook).
     # Resolve the prefix HERE (via CONDA_MODEL_PREFIX / the bin-adjacent walk) rather than letting
     # gc re-derive it: gc's module-relative walk lands in `<prefix>/lib` under the deep
     # lib/pythonX.Y/site-packages layout, one level short of the env root, so it would reap nothing.
@@ -316,13 +310,13 @@ def main(argv: list[str] | None = None) -> int:
 
         return gc._main(argv[1:] or [_self_prefix()])
 
-    # `conda-model fetch [model ...]` -> prefetch weights now (CI), no exec. No `--` passthrough: it
+    # `cm fetch [model ...]` -> prefetch weights now (CI), no exec. No `--` passthrough: it
     # runs no engine binary, so every arg is a model id.
     if verb == "fetch":
         return _cmd_fetch(_self_prefix(), argv[1:])
 
     if verb not in ("run", "chat", "serve"):
-        _err(f"conda-model: unknown verb {verb!r}")
+        _err(f"cm: unknown verb {verb!r}")
         _err(_USAGE)
         return 2
 
@@ -332,14 +326,14 @@ def main(argv: list[str] | None = None) -> int:
     if verb == "serve":
         model, opts = _parse_serve_opts(before)
         if not model:
-            _err("usage: conda-model serve <model> [--host H] [--port P] [--api-key K]")
+            _err("usage: cm serve <model> [--host H] [--port P] [--api-key K]")
             return 2
         return _cmd_serve(
             prefix, model, opts["host"], opts["port"], opts["api_key"], extra
         )
 
     if not before:
-        _err(f"usage: conda-model {verb} <model> ...")
+        _err(f"usage: cm {verb} <model> ...")
         return 2
     model = before[0]
 

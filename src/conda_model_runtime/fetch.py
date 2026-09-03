@@ -4,7 +4,7 @@ This used to be duplicated: the model package's post-link shell loop AND the plu
 downloaded into the shared content-addressed cache with identical atomic discipline (download to
 ``<sha>.partial`` -> verify sha256 -> atomic ``os.replace``). Both copies are gone; this is the one
 that remains. The plugin's fetch.py is now a thin shim that re-exports these functions (supplying
-conda's root prefix); the pixi-side CLI calls them directly with a self-derived prefix.
+conda's root prefix). The manager-neutral CLI calls them directly with a self-derived prefix.
 
 Stdlib ``urllib`` only -- no third-party dependency, so this package stays installable anywhere.
 """

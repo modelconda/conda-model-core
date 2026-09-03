@@ -2,9 +2,9 @@
 
 The model package ships a declarative ``conda-model.json`` pointer as BUILD CONTENT (conda and pixi
 both lay it down on link, with no hook). It names the weight files it wants, but ships none of them.
-``ensure_weights`` is called on the RUN path (``conda model run`` on the conda side, ``conda-model``
-on the pixi side, ``doc-summarizer`` for the app) to materialize those weights the first time they are
-needed.
+``ensure_weights`` is called on the RUN path (``conda model run`` on the conda side, ``cm`` under
+other package managers, ``doc-summarizer`` for the app) to materialize those weights the first time
+they are needed.
 
 It is deliberately CHECK-FIRST: for each declared file it looks in the env dir before fetching, and
 does nothing if the file is already there. That is the forward-compatibility hinge -- if a package
@@ -328,12 +328,17 @@ def _publish_cached_file(
         shutil.rmtree(staging_dir, ignore_errors=True)
 
 
-def ensure_weights(pointer_path: str | None, prefix: str | None = None) -> str:
+def ensure_weights(
+    pointer_path: str | None,
+    prefix: str | None = None,
+    *,
+    progress_prefix: str = "conda-model",
+) -> str:
     """Materialize and verify every declared weight file in the environment.
 
     Returns the resolved absolute weights path only after every declared file verifies. Solve-only
-    pointers return ``""``. Pointer and materialization failures raise typed errors for the command
-    boundary to render once.
+    pointers return ``""``. Pointer and materialization failures raise typed errors for the caller
+    to render once. ``progress_prefix`` identifies that caller in fetch progress output.
 
     Files go through the shared content-addressed cache and are HARDLINKED into the env (``cp``
     fallback across filesystems), so weights live once on disk and the hardlink count is the refcount
@@ -366,7 +371,8 @@ def ensure_weights(pointer_path: str | None, prefix: str | None = None) -> str:
 
         size_note = f" ({_fmt_size(size_bytes)})"
         print(
-            f"conda-model: fetching {pointer['model_id']} weights — {filename}{size_note}",
+            f"{progress_prefix}: fetching {pointer['model_id']} weights — "
+            f"{filename}{size_note}",
             file=sys.stderr,
         )
         cached = download_to_cache(

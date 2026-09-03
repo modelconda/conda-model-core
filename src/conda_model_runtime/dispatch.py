@@ -1,6 +1,6 @@
 """Engine -> argv hand-off: the single source of truth for run/chat/serve dispatch.
 
-Both the conda plugin (``conda model run|chat|serve``) and the pixi-side CLI (``conda-model
+Both the conda plugin (``conda model run|chat|serve``) and the manager-neutral CLI (``cm
 run|chat|serve``) resolve a model NAME to a ``conda-model.json`` pointer, materialize its weights
 lazily, and then hand off to the ENGINE'S OWN binary. That last step -- pick the binary for the
 pointer's engine/task, build its argv, forward the user's post-``--`` flags, and (for llama-cli)
@@ -11,8 +11,8 @@ and so does the runtime CLI that ships to pixi. We reimplement NO inference -- e
 thin ``subprocess`` hand-off to a binary the engine package installed (``llama-cli``, ``mlx_lm.*``,
 ``vllm``, ``whisper-cli``, ``llama-mtmd-cli``).
 
-Message prefix: the caller sets ``MSG_PREFIX`` -- ``"conda model"`` for the plugin (keeps its output
-byte-identical), ``"conda-model"`` for the pixi CLI -- so diagnostics name the verb the user
+Message prefix: the caller sets ``MSG_PREFIX`` -- ``"conda model"`` for the plugin and ``"cm"`` for
+the manager-neutral CLI -- so diagnostics name the verb the user
 actually typed. Everything else about the hand-off is identical on both sides.
 """
 
