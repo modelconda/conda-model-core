@@ -129,7 +129,7 @@ def _cmd_fetch(prefix: str, models: list[str]) -> int:
     targets = models or _installed_models(prefix)
     if not targets:
         _err(f"cm: no models installed in {prefix}")
-        _err("  install one first, e.g.:  pixi add qwen2.5-0.5b-gguf")
+        _err("  install one first, e.g.:  pixi add qwen2.5-0.5b")
         return 0
     failed = 0
     for model in targets:
