@@ -121,13 +121,9 @@ def _run_llamacpp(
         )
         return 1
 
-    # llama-cli (newer llama.cpp, which dropped llama-run): flag-based, and -no-cnv alone never exits,
-    # so we need -st (single-turn) -- but that boots conversation mode, which prints an interactive-UI
-    # banner ("available commands: /read /glob ...") and echoes the prompt as "> <prompt>" before the
-    # answer. We capture stdout and strip that preamble.
-    # `extra` (user's post-`--` flags) go LAST so they win on conflict. Caveat: a flag that re-enables
-    # conversation mode (undoing our -no-cnv/-st) can break the one-shot stdout-stripping below -- a
-    # documented limit of passthrough on this path, not something we guard against.
+    # Single-turn mode exits after answering the prompt. Its interactive banner and prompt echo
+    # are stripped from stdout. llama.cpp 0.3.0.10760 removed the older -no-cnv option.
+    # Native flags go last so user overrides retain their normal precedence.
     argv = [
         llama_cli,
         "-m",
@@ -136,7 +132,6 @@ def _run_llamacpp(
         prompt,
         "-n",
         "512",
-        "-no-cnv",
         "-st",
         "--no-display-prompt",
         *extra,

@@ -139,7 +139,13 @@ def _render_bar(done: int, total: int, elapsed: float = 0.0, width: int = 28) ->
 
 
 def download_to_cache(
-    url: str, sha256: str, size_bytes: int, prefix: str, filename: str | None = None
+    url: str,
+    sha256: str,
+    size_bytes: int,
+    prefix: str,
+    filename: str | None = None,
+    *,
+    progress: bool = True,
 ) -> str:
     """Stream ``url`` into the cache with a live bar; verify sha256; atomic move into place.
 
@@ -186,8 +192,9 @@ def download_to_cache(
                 out.write(chunk)
                 h.update(chunk)
                 done += len(chunk)
-                _render_bar(done, total, time.monotonic() - start)
-                rendered = True
+                if progress:
+                    _render_bar(done, total, time.monotonic() - start)
+                    rendered = True
 
         got = h.hexdigest()
         if done != size_bytes:
