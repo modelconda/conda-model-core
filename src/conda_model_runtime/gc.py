@@ -8,8 +8,9 @@ pixi runs neither hook. ``pixi remove <model>`` deletes the tracked ``conda-mode
 leaves behind files materialized by the runtime. This module therefore does two passes:
 
   1. reap orphaned environment weights whose pointer is gone and whose hardlink or ownership receipt
-     proves the runtime created them
-  2. sweep the shared cache for blobs that are now unreferenced (``st_nlink <= 1``).
+     proves the runtime created them, plus the AirLLM layer-shard reference tokens beside them
+  2. sweep the shared cache for derived layer-shard dirs and blobs that are now unreferenced
+     (``st_nlink <= 1``), then drop the verification stamps of blobs that are gone.
 
     python -m conda_model_runtime.gc            # reap+sweep for THIS env's root
     python -m conda_model_runtime.gc <prefix>   # reap+sweep for another env's root
@@ -23,6 +24,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import stat
 import sys
 
@@ -37,8 +39,14 @@ from .fetch import file_matches
 
 _CACHE_ENTRY = re.compile(r"[0-9a-f]{64}(?:\.[^/\\]+)?")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+_STAMP = re.compile(r"([0-9a-f]{64})-[0-9]+-[0-9]+\.json")
 _OWNERSHIP_RECEIPT = re.compile(
     rf"{re.escape(OWNERSHIP_RECEIPT_PREFIX)}[0-9a-f]{{64}}\.json"
+)
+# Adapter-created hardlink to a derived layer-shard dir's `.ref` (see paths.py). The prefix
+# is reserved by the pointer validator, so no package-declared file can carry this name.
+_AIRLLM_REF_TOKEN = re.compile(
+    rf"{re.escape(paths.AIRLLM_REF_TOKEN_PREFIX)}[0-9a-f]{{64}}"
 )
 
 
@@ -210,7 +218,10 @@ def reap_orphaned_env_weights(prefix: str) -> list[str]:
                     and relative_path not in package_owned
                     and not os.path.lexists(pointer)
                     and stat.S_ISREG(entry.st_mode)
-                    and (entry.st_dev, entry.st_ino) in cache_inodes
+                    and (
+                        (entry.st_dev, entry.st_ino) in cache_inodes
+                        or _AIRLLM_REF_TOKEN.fullmatch(filename)
+                    )
                 ):
                     os.remove(path)
             except OSError:
@@ -296,22 +307,118 @@ def sweep_cache(cache: str, protected: set[str] | None = None) -> list[str]:
     return reclaimed
 
 
+def sweep_stamps(cache: str) -> list[str]:
+    """Delete verification stamps whose blob is gone, only from an owned cache.
+
+    A stamp is named ``<sha256>-<st_dev>-<st_ino>.json`` (see ``fetch.file_verified``); it is stale
+    once no ``<sha256>[.ext]`` blob remains in the cache root. Returns the removed stamp paths.
+    """
+    removed: list[str] = []
+    if not paths.cache_is_owned_path(cache):
+        return removed
+    root = paths.verified_root(cache)
+    try:
+        if not stat.S_ISDIR(os.lstat(root).st_mode):
+            return removed
+        stamps = os.listdir(root)
+        blobs = {
+            name[:64] for name in os.listdir(cache) if _CACHE_ENTRY.fullmatch(name)
+        }
+    except OSError:
+        return removed  # no stamps dir, or unreadable: leave the stamps (they are only a shortcut)
+    for name in stamps:
+        match = _STAMP.fullmatch(name)
+        if match is None or match.group(1) in blobs:
+            continue
+        path = os.path.join(root, name)
+        try:
+            os.remove(path)
+            removed.append(path)
+        except OSError:
+            continue
+    return removed
+
+
+def sweep_derived(cache: str) -> list[str]:
+    """Delete AirLLM layer-shard dirs no environment references, only from an owned cache.
+
+    A derived dir is unreferenced when its ``.ref`` has ``st_nlink <= 1`` (every env token is gone)
+    or it never got one. Dirs marked ``.retain`` (their env could not hardlink the reference) are
+    never collected. The dir's ``flock`` is taken non-blocking first, so a split in progress is
+    skipped rather than deleted from under its writer.
+    """
+    reclaimed: list[str] = []
+    if not paths.cache_is_owned_path(cache):
+        return reclaimed
+    root = paths.derived_root(cache)
+    try:
+        for part in (os.path.dirname(root), root):
+            if not stat.S_ISDIR(os.lstat(part).st_mode):
+                return reclaimed
+        keys = os.listdir(root)
+    except FileNotFoundError:
+        return reclaimed
+    try:
+        import fcntl
+    except ImportError:  # no POSIX locks, so no layer shards were ever created here
+        return reclaimed
+    for key in keys:
+        if not _SHA256.fullmatch(key):
+            continue
+        derived = os.path.join(root, key)
+        try:
+            if not stat.S_ISDIR(os.lstat(derived).st_mode):
+                continue
+            fd = os.open(
+                os.path.join(derived, paths.LOCK_NAME),
+                os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
+                0o644,
+            )
+        except OSError:
+            continue
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue  # a split (or run) holds it
+            if os.path.lexists(os.path.join(derived, paths.RETAIN_NAME)):
+                continue
+            try:
+                ref = os.lstat(os.path.join(derived, paths.REF_NAME))
+            except FileNotFoundError:
+                ref = None
+            if ref is not None and (not stat.S_ISREG(ref.st_mode) or ref.st_nlink > 1):
+                continue
+            shutil.rmtree(derived)
+            reclaimed.append(derived)
+        except OSError:
+            continue
+        finally:
+            os.close(fd)
+    return reclaimed
+
+
 def sweep(prefix: str) -> list[str]:
-    """Reap orphaned env weights, then delete unreferenced owned cache blobs.
+    """Reap orphaned env weights, then delete unreferenced owned derived dirs and cache blobs.
 
     ``prefix`` is any install prefix under the root whose cache should be swept (see paths.cache_dir).
-    Returns the reclaimed cache-blob paths. Reaping orphaned env dirs FIRST is what makes this work
-    under pixi, where the blob would otherwise stay pinned by a leftover env hardlink.
+    Returns the reclaimed paths. Reaping orphaned env dirs FIRST is what makes this work under pixi,
+    where the blob would otherwise stay pinned by a leftover env hardlink. Derived layer shards go
+    before blobs: AirLLM hardlinks one-per-file layers to the weights, so a derived dir can pin a
+    blob's link count.
     """
     cache = paths.cache_dir(prefix)
     reap_orphaned_env_weights(prefix)
     if os.environ.get("CONDA_MODEL_CACHE"):
         return []
+    reclaimed = sweep_derived(cache)
     try:
         protected = _live_cache_entries(prefix)
     except OSError:
-        return []
-    return sweep_cache(cache, protected)
+        return reclaimed
+    reclaimed += sweep_cache(cache, protected)
+    sweep_stamps(cache)  # bookkeeping only, so not reported as reclaimed weights
+    return reclaimed
 
 
 def _self_prefix() -> str:

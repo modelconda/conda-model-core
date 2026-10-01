@@ -6,10 +6,12 @@ lazily, and then hand off to the ENGINE'S OWN binary. That last step -- pick the
 pointer's engine/task, build its argv, forward the user's post-``--`` flags, and (for llama-cli)
 strip the interactive banner -- is what lives here, so it cannot drift between the two front ends.
 
-conda-FREE by construction (only ``os``/``glob``/``subprocess``): the plugin imports these handlers,
-and so does the runtime CLI that ships to pixi. We reimplement NO inference -- every handler is a
-thin ``subprocess`` hand-off to a binary the engine package installed (``llama-cli``, ``mlx_lm.*``,
-``vllm``, ``whisper-cli``, ``llama-mtmd-cli``).
+conda-FREE by construction (only ``os``/``glob``/``subprocess`` plus this package): the plugin
+imports these handlers, and so does the runtime CLI that ships to pixi. We reimplement NO inference
+-- every handler is a thin ``subprocess`` hand-off to a binary the engine package installed
+(``llama-cli``, ``mlx_lm.*``, ``vllm``, ``whisper-cli``, ``llama-mtmd-cli``, and the AirLLM
+adapter's ``conda-model-airllm``) or, for vLLM's Python API, to a small inline driver run by the
+environment's own python.
 
 Message prefix: the caller sets ``MSG_PREFIX`` -- ``"conda model"`` for the plugin and ``"cm"`` for
 the manager-neutral CLI -- so diagnostics name the verb the user
@@ -274,6 +276,53 @@ def _run_vllm(
         return 1
 
 
+# Raw engine output instead of the AirLLM adapter's status line (``--verbose`` on both front ends).
+# The variable is inherited by the adapter process, which reads it itself.
+VERBOSE_ENV = "CONDA_MODEL_VERBOSE"
+# Tells the AirLLM adapter which verb the user typed, so its notices name it (see MSG_PREFIX).
+MSG_PREFIX_ENV = "CONDA_MODEL_MSG_PREFIX"
+
+
+def verbose_enabled() -> bool:
+    """Whether the user asked for raw engine output (``--verbose`` / ``CONDA_MODEL_VERBOSE=1``)."""
+    return os.environ.get(VERBOSE_ENV, "") not in ("", "0")
+
+
+def _run_airllm(
+    prefix: str, weights: str, prompt: str, extra: list[str] | None = None
+) -> int:
+    """ONE-SHOT delegate to AirLLM (layer-streaming inference; linux-64 and osx-arm64).
+
+    `weights` is the verified model DIR (safetensors checkpoint + tokenizer/config). AirLLM has no
+    CLI of its own, so the engine package installs one: `airllm-engine` depends on the
+    `conda-model-airllm` adapter, whose console script prepares the shared layer split (lock,
+    `.complete` marker, disk preflight, hardlink refcount), loads, and generates in one process.
+    That script is the whole contract, so neither this runtime nor conda base carries AirLLM code.
+    Run only: no chat REPL or server, because per-token latency is roughly model bytes / disk
+    bandwidth.
+    """
+    adapter = _executable(prefix, "conda-model-airllm")
+    if not adapter:
+        _err(f"{MSG_PREFIX}: conda-model-airllm not found in {prefix}")
+        _err(
+            "  the engine (airllm-engine -> conda-model-airllm) is not installed in this environment."
+        )
+        return 1
+    if extra:
+        # The adapter takes no engine flags: nowhere to forward native flags.
+        _err(
+            f"{MSG_PREFIX}: extra args after -- are ignored for AirLLM one-shot (no CLI)."
+        )
+    env = dict(os.environ)
+    env[MSG_PREFIX_ENV] = MSG_PREFIX
+    argv = [adapter, "run", prefix, weights, prompt]
+    try:
+        return subprocess.run(argv, stdin=subprocess.DEVNULL, env=env).returncode
+    except OSError as exc:
+        _err(f"{MSG_PREFIX}: failed to exec conda-model-airllm: {exc}")
+        return 1
+
+
 def _run_whispercpp(
     prefix: str, weights: str, audio: str, extra: list[str] | None = None
 ) -> int:
@@ -485,13 +534,16 @@ def _serve_vllm(
 
 # Engine -> run handler for TEXT GENERATION. onnx is intentionally absent (solve/gate-only in this
 # POC -- no bundled ONNX generate CLI); adding one is a localized change: a new handler + one line.
-# For text-gen the pointer's `engine` field drives dispatch (three engines, one task); non-text tasks
+# For text-gen the pointer's `engine` field drives dispatch (four engines, one task); non-text tasks
 # dispatch on `task` below. vLLM's run path is one-shot only and CUDA-box only (its GPU runtime is
 # linux-64 + CUDA), so it hands off to a tiny inline `from vllm import LLM` driver via the env python.
+# AirLLM hands off to its adapter's `conda-model-airllm` script, and is run-only BY DESIGN: it
+# streams every layer from disk per token, so it has no entry in the chat or serve tables below.
 _ENGINE_RUNNERS = {
     "llamacpp-engine": _run_llamacpp,
     "mlx-engine": _run_mlx,
     "vllm-engine": _run_vllm,
+    "airllm-engine": _run_airllm,
 }
 
 # (Task, engine) -> run handler for NON-TEXT modalities. The explicit pair selects the I/O shape:
@@ -530,7 +582,7 @@ _ENGINE_SERVERS = {
 def _run_handler_for(ptr: dict):
     """Resolve the pointer to a run handler, or None if this model is solve/gate-only here.
 
-    Text generation has three engines (llama.cpp, MLX, vLLM) for one task, so it dispatches on
+    Text generation has four engines (llama.cpp, MLX, vLLM, AirLLM) for one task, so it dispatches on
     `engine`. Every other modality requires an explicit supported task and engine pair. Keeping both
     tables behind one resolver means `_weights_status` and `_cmd_run` agree on what is runnable."""
     task = ptr.get("task", "text-generation")

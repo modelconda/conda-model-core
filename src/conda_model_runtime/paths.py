@@ -20,6 +20,22 @@ import time
 
 CACHE_MARKER = ".conda-model-cache-v1"
 _CACHE_MARKER_CONTENT = "owned by conda-model-runtime\n"
+# Engine-derived artifacts (AirLLM layer shards) live beside the blobs, keyed by a content digest.
+DERIVED_DIRNAME = "derived"
+AIRLLM_ENGINE_DIR = "airllm"
+# Per-environment hardlink to a derived dir's `.ref`, so `st_nlink` counts the envs that use it.
+AIRLLM_REF_TOKEN_PREFIX = ".airllm-ref-"
+# Names inside one derived dir. This is the on-disk contract shared with engine adapters: the
+# adapter in the environment (conda-model-airllm) produces the dir, while `gc.sweep_derived` -- run
+# from base on `conda remove`, where no adapter is installed -- collects it.
+LOCK_NAME = ".lock"  # exclusive flock held while the split is produced or checked
+REF_NAME = ".ref"  # hardlinked into each env as the ref token; st_nlink is the refcount
+RETAIN_NAME = (
+    ".retain"  # the env could not hardlink `.ref`: never collect automatically
+)
+MARKER_NAME = ".complete"  # written only after a successful split
+# Verification stamps: `<sha256>-<st_dev>-<st_ino>.json`, one per verified inode (see fetch.py).
+VERIFIED_DIRNAME = "verified"
 
 
 def root_prefix(prefix: str) -> str:
@@ -138,6 +154,30 @@ def _suffix(filename: str | None) -> str:
     if not filename:
         return ".gguf"  # back-compat default for legacy single-GGUF callers
     return os.path.splitext(os.path.basename(filename))[1]
+
+
+def derived_root(cache: str, engine: str = AIRLLM_ENGINE_DIR) -> str:
+    """Directory holding one engine's derived artifacts inside ``cache``."""
+    return os.path.join(cache, DERIVED_DIRNAME, engine)
+
+
+def derived_dir(prefix: str, key: str, engine: str = AIRLLM_ENGINE_DIR) -> str:
+    """``<cache>/derived/<engine>/<key>/`` for the install ``prefix``'s shared cache.
+
+    ``key`` is a content digest of everything that determines the artifact (see
+    ``conda_model_airllm.layer_shards.derived_key``), so environments with identical weights share one copy.
+    """
+    return os.path.join(derived_root(cache_dir(prefix), engine), key)
+
+
+def verified_root(cache: str) -> str:
+    """Directory holding the verification stamps inside ``cache``."""
+    return os.path.join(cache, VERIFIED_DIRNAME)
+
+
+def verified_dir(prefix: str) -> str:
+    """``<cache>/verified/`` for the install ``prefix``'s shared cache (see ``fetch.file_verified``)."""
+    return verified_root(cache_dir(prefix))
 
 
 def cached_path(sha256: str, prefix: str, filename: str | None = None) -> str:

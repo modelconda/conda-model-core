@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import http.client
+import json
 import os
 import re
 import stat
@@ -21,29 +22,57 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from typing import TYPE_CHECKING
 
 from . import paths
 from .exceptions import ModelMaterializationError
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 _MB = 1024 * 1024
 _GB = 1024 * _MB
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
-def file_matches(path: str, sha256: str, size_bytes: int) -> bool:
-    """Whether a regular non-symlink file has the declared size and digest."""
+def file_matches(
+    path: str,
+    sha256: str,
+    size_bytes: int,
+    *,
+    progress: Callable[[int, int], None] | None = None,
+) -> bool:
+    """Whether a regular non-symlink file has the declared size and digest.
+
+    ``progress(done, total)`` is called as bytes are hashed.
+    """
+    return verified_stat(path, sha256, size_bytes, progress=progress) is not None
+
+
+def verified_stat(
+    path: str,
+    sha256: str,
+    size_bytes: int,
+    *,
+    progress: Callable[[int, int], None] | None = None,
+) -> os.stat_result | None:
+    """Fully hash ``path``; return its final ``lstat`` if it matches, else ``None``.
+
+    The returned stat is the state the digest was proven for (identical before, during, and after
+    the read on POSIX), which is what a verification stamp records.
+    """
     if not _SHA256.fullmatch(sha256) or type(size_bytes) is not int or size_bytes <= 0:
-        return False
+        return None
     try:
         before = os.lstat(path)
         if not stat.S_ISREG(before.st_mode) or before.st_size != size_bytes:
-            return False
+            return None
         flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
         fd = os.open(path, flags)
         with os.fdopen(fd, "rb") as fh:
             opened = os.fstat(fh.fileno())
             if not stat.S_ISREG(opened.st_mode) or opened.st_size != size_bytes:
-                return False
+                return None
             # POSIX only: the opened handle must be the SAME inode the path named a moment ago (a
             # symlink/rename swap between lstat and open changes st_dev/st_ino). Windows can report a
             # different or zeroed identity for a path-lstat vs an fd-fstat of the same file, so this
@@ -53,10 +82,14 @@ def file_matches(path: str, sha256: str, size_bytes: int) -> bool:
                 before.st_dev,
                 before.st_ino,
             ):
-                return False
+                return None
             digest = hashlib.sha256()
+            done = 0
             while chunk := fh.read(1024 * 1024):
                 digest.update(chunk)
+                if progress is not None:
+                    done += len(chunk)
+                    progress(done, size_bytes)
             after = os.fstat(fh.fileno())
         final = os.lstat(path)
         if (
@@ -65,7 +98,7 @@ def file_matches(path: str, sha256: str, size_bytes: int) -> bool:
             or not stat.S_ISREG(final.st_mode)
             or digest.hexdigest() != sha256
         ):
-            return False
+            return None
         # POSIX only: assert the file did not change underneath the read -- identical size + timestamps
         # + inode across open, end-of-read, and the final path-stat. Windows updates mtime/ctime lazily
         # on handle close (and st_ctime is CREATION time, not change time), so these three stats
@@ -94,10 +127,114 @@ def file_matches(path: str, sha256: str, size_bytes: int) -> bool:
                 final.st_ino,
             )
             if not (opened_state == after_state == final_state):
-                return False
-        return True
+                return None
+        return final
+    except OSError:
+        return None
+
+
+# --- verification stamps -------------------------------------------------------------------------
+#
+# Re-hashing every weight file on every run costs seconds for a 2 GB model and minutes for a 140 GB
+# one. After a full verification we record the file's POSIX stat identity in
+# ``<cache>/verified/<sha256>-<st_dev>-<st_ino>.json`` ({size, mtime_ns, ctime_ns}); a later quick
+# check that finds the same inode with the same size, mtime, and ctime skips the hash.
+#
+# Why that is sound on POSIX: ctime cannot be set by a user -- any write, truncate, chmod, utime,
+# link, unlink, or rename of the inode moves it -- so content cannot change without invalidating
+# the stamp. Keying on the inode means an env hardlink shares its blob's stamp while a copied file
+# gets its own. The stamps live inside the same user-writable cache that holds the blobs, so they
+# add no new trust boundary: whoever could forge a stamp could equally replace the blob. Windows
+# always hashes in full (st_ctime is creation time there, and mtime is user-settable).
+_STAMP_KEYS = ("size", "mtime_ns", "ctime_ns")
+
+
+def _stamp_state(entry: os.stat_result) -> dict[str, int]:
+    return {
+        "size": entry.st_size,
+        "mtime_ns": entry.st_mtime_ns,
+        "ctime_ns": entry.st_ctime_ns,
+    }
+
+
+def _stamp_path(prefix: str, sha256: str, entry: os.stat_result) -> str:
+    return os.path.join(
+        paths.verified_dir(prefix), f"{sha256}-{entry.st_dev}-{entry.st_ino}.json"
+    )
+
+
+def _stamp_matches(path: str, sha256: str, size_bytes: int, prefix: str) -> bool:
+    """Whether a stamp proves ``path`` unchanged since its last full verification."""
+    try:
+        entry = os.lstat(path)
     except OSError:
         return False
+    if not stat.S_ISREG(entry.st_mode) or entry.st_size != size_bytes:
+        return False
+    try:
+        with open(_stamp_path(prefix, sha256, entry), encoding="utf-8") as fh:
+            recorded = json.load(fh)
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return False  # absent, unreadable, or corrupt: hash in full
+    if not isinstance(recorded, dict) or any(
+        type(recorded.get(key)) is not int for key in _STAMP_KEYS
+    ):
+        return False
+    return {key: recorded[key] for key in _STAMP_KEYS} == _stamp_state(entry)
+
+
+def record_stamp(entry: os.stat_result, sha256: str, prefix: str) -> None:
+    """Record that the inode in ``entry`` was fully verified against ``sha256`` (POSIX only)."""
+    if os.name == "nt" or not _SHA256.fullmatch(sha256):
+        return
+    tmp = ""
+    try:
+        paths.prepare_cache_dir(prefix)
+        root = paths.verified_dir(prefix)
+        os.makedirs(root, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=root, prefix=".stamp-", delete=False
+        ) as fh:
+            tmp = fh.name
+            json.dump(_stamp_state(entry), fh, sort_keys=True)
+            fh.write("\n")
+        os.replace(tmp, _stamp_path(prefix, sha256, entry))
+        tmp = ""
+    except OSError:
+        # A stamp is only a shortcut. An unwritable or unadoptable cache means the next run
+        # hashes this file in full again, which is slower but exactly as safe.
+        pass
+    finally:
+        if tmp:
+            _quiet_remove(tmp)
+
+
+def file_verified(
+    path: str,
+    sha256: str,
+    size_bytes: int,
+    prefix: str,
+    *,
+    full: bool = False,
+    progress: Callable[[int, int], None] | None = None,
+) -> bool:
+    """Whether ``path`` holds the declared bytes, skipping the hash when a stamp proves it.
+
+    ``full`` forces the hash (the explicit ``fetch`` verbs). A successful full hash records a
+    stamp. ``progress(done, total)`` is called only while actually hashing.
+    """
+    if (
+        os.name != "nt"
+        and not full
+        and _SHA256.fullmatch(sha256)
+        and _stamp_matches(path, sha256, size_bytes, prefix)
+    ):
+        return True
+    entry = verified_stat(path, sha256, size_bytes, progress=progress)
+    if entry is None:
+        return False
+    record_stamp(entry, sha256, prefix)
+    return True
 
 
 def _fmt_size(n: float) -> str:

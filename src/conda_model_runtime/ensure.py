@@ -28,6 +28,7 @@ import stat
 import sys
 import tempfile
 import unicodedata
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from .exceptions import ModelMaterializationError, PointerValidationError
@@ -35,7 +36,14 @@ from .fetch import (
     _fmt_size,
     download_to_cache,
     file_matches,
+    file_verified,
+    record_stamp,
+    verified_stat,
 )
+from .paths import AIRLLM_REF_TOKEN_PREFIX
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 POINTER_SCHEMA_VERSION = 2
 OWNERSHIP_RECEIPT_PREFIX = ".conda-model-owned-"
@@ -119,6 +127,17 @@ def validate_pointer(value: object) -> dict:
         if filename.casefold().startswith(OWNERSHIP_RECEIPT_PREFIX):
             raise PointerValidationError(
                 f"files[{index}].filename uses the runtime ownership prefix"
+            )
+        if filename.casefold().startswith(AIRLLM_REF_TOKEN_PREFIX):
+            raise PointerValidationError(
+                f"files[{index}].filename uses the runtime layer-shard reference prefix"
+            )
+        if pointer.get("format") == "safetensors" and filename.casefold().endswith(
+            ".py"
+        ):
+            raise PointerValidationError(
+                f"files[{index}].filename is a Python file, which AirLLM would execute "
+                "(trust_remote_code); safetensors pointers must not declare Python files"
             )
         portable_filename = unicodedata.normalize("NFC", filename).casefold()
         if portable_filename in portable_filenames:
@@ -299,9 +318,14 @@ def _write_ownership_receipt(
 
 
 def _publish_cached_file(
-    cached: str, out: str, filename: str, sha256: str, size_bytes: int
+    cached: str, out: str, filename: str, sha256: str, size_bytes: int, prefix: str
 ) -> None:
-    """Atomically publish one verified cache file without following destination links."""
+    """Atomically publish one verified cache file without following destination links.
+
+    The published file is stamped as verified (see ``fetch.file_verified``) so the first run after a
+    fetch does not hash it again. The stamp is taken after ``os.replace`` because the rename itself
+    moves ctime, and only when the inode, size, and mtime are still the ones that were hashed.
+    """
     pointer_dir = os.path.dirname(out)
     staging_dir = tempfile.mkdtemp(prefix=".conda-model-", dir=pointer_dir)
     staged = os.path.join(staging_dir, filename)
@@ -318,14 +342,37 @@ def _publish_cached_file(
             with os.fdopen(fd, "rb") as source, open(staged, "xb") as target:
                 shutil.copyfileobj(source, target)
             os.chmod(staged, 0o644)
-        if not file_matches(staged, sha256, size_bytes):
+        hashed = verified_stat(staged, sha256, size_bytes)
+        if hashed is None:
             raise ModelMaterializationError(
                 f"cached file for {filename!r} changed during materialization"
             )
         _write_ownership_receipt(pointer_dir, filename, sha256, size_bytes)
         os.replace(staged, out)
+        published = os.lstat(out)
+        if (
+            published.st_dev,
+            published.st_ino,
+            published.st_size,
+            published.st_mtime_ns,
+        ) == (hashed.st_dev, hashed.st_ino, hashed.st_size, hashed.st_mtime_ns):
+            record_stamp(published, sha256, prefix)
     finally:
         shutil.rmtree(staging_dir, ignore_errors=True)
+
+
+def _model_progress(
+    on_verify: Callable[[str, int, int], None],
+    filename: str,
+    offset: int,
+    model_bytes: int,
+) -> Callable[[int, int], None]:
+    """Turn one file's ``(done, total)`` hashing progress into whole-model byte counts."""
+
+    def progress(done: int, _total: int) -> None:
+        on_verify(filename, offset + done, model_bytes)
+
+    return progress
 
 
 def ensure_weights(
@@ -333,6 +380,9 @@ def ensure_weights(
     prefix: str | None = None,
     *,
     progress_prefix: str = "conda-model",
+    full_verify: bool = False,
+    on_verify: Callable[[str, int, int], None] | None = None,
+    before_fetch: Callable[[], None] | None = None,
 ) -> str:
     """Materialize and verify every declared weight file in the environment.
 
@@ -343,6 +393,12 @@ def ensure_weights(
     Files go through the shared content-addressed cache and are HARDLINKED into the env (``cp``
     fallback across filesystems), so weights live once on disk and the hardlink count is the refcount
     (see gc.py).
+
+    Present files are checked with ``fetch.file_verified``: a matching verification stamp skips the
+    hash unless ``full_verify`` is set (the explicit ``fetch`` verbs). ``on_verify(filename, done,
+    total)`` reports hashing progress in bytes ACROSS the whole model (files before ``filename``
+    count as done), and is called only when a file is really hashed. ``before_fetch()`` runs before
+    any download output, so a caller's live status line can get out of the way.
     """
     if not pointer_path:
         raise PointerValidationError("pointer path is required")
@@ -350,14 +406,26 @@ def ensure_weights(
     if prefix is None:
         prefix = prefix_from_pointer(pointer_path)
     pointer_dir = _installed_pointer_dir(pointer_path, prefix, pointer)
+    model_bytes = sum(file["size_bytes"] for file in pointer["files"])
+    offset = 0
 
     for file in pointer["files"]:
         filename = file["filename"]
         out = os.path.join(pointer_dir, filename)
         sha256 = file["source_sha256"]
         size_bytes = file["size_bytes"]
-        if file_matches(out, sha256, size_bytes):
+        progress = (
+            None
+            if on_verify is None
+            else _model_progress(on_verify, filename, offset, model_bytes)
+        )
+        offset += size_bytes
+        if file_verified(
+            out, sha256, size_bytes, prefix, full=full_verify, progress=progress
+        ):
             continue
+        if before_fetch is not None:
+            before_fetch()
         if os.path.lexists(out):
             out_stat = os.lstat(out)
             if stat.S_ISLNK(out_stat.st_mode):
@@ -384,7 +452,7 @@ def ensure_weights(
         )
         for attempt in range(2):
             try:
-                _publish_cached_file(cached, out, filename, sha256, size_bytes)
+                _publish_cached_file(cached, out, filename, sha256, size_bytes, prefix)
                 break
             except (ModelMaterializationError, OSError) as exc:
                 if attempt == 0 and not file_matches(cached, sha256, size_bytes):

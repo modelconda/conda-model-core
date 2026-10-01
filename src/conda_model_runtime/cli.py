@@ -23,7 +23,8 @@ Step 4 is THE SAME code the plugin's ``conda model`` verb uses (``dispatch``), s
 behave identically on both sides -- including the llama-cli banner strip and the MLX chat REPL.
 
 SCOPE / ASYMMETRY WITH THE PLUGIN (documented on purpose): the shared dispatch tables cover
-text-generation (llama.cpp, MLX, vLLM), plus speech-to-text and vision on the run path. The plugin
+text-generation (llama.cpp, MLX, vLLM, and run-only AirLLM), plus speech-to-text and vision on the
+run path. The plugin
 additionally carries ``search``/``list``/``info`` introspection (repodata + pointer readers that are
 genuinely conda-flavored). This CLI stays a thin run/chat/serve/gc front end; a model whose task is
 not wired prints an honest message rather than crashing. Weight fetching -- the load-bearing
@@ -38,6 +39,7 @@ import sys
 
 from . import dispatch, ensure
 from .exceptions import ModelMaterializationError, PointerValidationError
+from .progress import ensure_reporter
 
 # Diagnostics from the shared handlers should name the command the user typed.
 dispatch.MSG_PREFIX = "cm"
@@ -96,17 +98,35 @@ def _load_pointer(prefix: str, model: str) -> tuple[str, dict] | None:
         return None
 
 
-def _ensure_present(ptr_path: str, prefix: str, model: str) -> str | None:
-    """Return fully verified weights, or render one materialization failure."""
+def _ensure_present(
+    ptr_path: str, prefix: str, model: str, *, full_verify: bool = False
+) -> str | None:
+    """Return fully verified weights, or render one materialization failure.
+
+    A ``verifying weights`` status line shows only while a file is really hashed (a first run, or
+    ``full_verify`` for ``fetch``); repeat runs skip the hash via verification stamps.
+    """
+    line, verifying = ensure_reporter(model, enabled=not dispatch.verbose_enabled())
+
     try:
-        return ensure.ensure_weights(ptr_path, prefix, progress_prefix="cm")
+        return ensure.ensure_weights(
+            ptr_path,
+            prefix,
+            progress_prefix="cm",
+            full_verify=full_verify,
+            on_verify=verifying,
+            before_fetch=line.clear,
+        )
     except (
         PointerValidationError,
         ModelMaterializationError,
         OSError,
     ) as exc:
+        line.clear()
         _err(f"cm: failed to materialize weights for '{model}': {exc}")
         return None
+    finally:
+        line.clear()
 
 
 def _installed_models(prefix: str) -> list[str]:
@@ -123,7 +143,8 @@ def _cmd_fetch(prefix: str, models: list[str]) -> int:
 
     ``run``/``chat``/``serve`` materialize lazily on first use, which is wrong for CI: it puts a
     multi-GB download on the critical path of the first request and hides a broken/offline fetch until
-    then. ``fetch`` moves that download into an explicit, cache-able build step. With no model args it
+    then. ``fetch`` moves that download into an explicit, cache-able build step, and re-hashes every
+    present file in full (it ignores verification stamps). With no model args it
     prefetches every installed model. Returns non-zero if ANY named/installed model's weights could not
     be made present, so a CI step fails loudly rather than deferring the failure to run time."""
     targets = models or _installed_models(prefix)
@@ -141,7 +162,7 @@ def _cmd_fetch(prefix: str, models: list[str]) -> int:
         if not (pointer.get("files") or []):
             print(f"cm: {model} is gate/solve-only — no weights to fetch")
             continue
-        weights = _ensure_present(ptr_path, prefix, model)
+        weights = _ensure_present(ptr_path, prefix, model, full_verify=True)
         if weights is not None:
             print(f"cm: {model} weights present — {weights}")
         else:
@@ -164,7 +185,7 @@ def _cmd_run(prefix: str, model: str, prompt: str, extra: list[str]) -> int:
         engine = pointer.get("engine", "")
         _err(f"cm: '{model}' ({task} on '{engine}') is not wired for this CLI.")
         _err(
-            "  This manager-neutral runner covers text-generation (llama.cpp, MLX, vLLM). For ASR/vision"
+            "  This manager-neutral runner covers text-generation (llama.cpp, MLX, vLLM, AirLLM). For ASR/vision"
         )
         _err(
             "  file inputs or introspection use the conda-model plugin's `conda model` verb."
@@ -207,7 +228,8 @@ def _cmd_chat(prefix: str, model: str, extra: list[str]) -> int:
     if handler is None:
         _err(f"cm: the '{engine}' engine has no interactive REPL.")
         _err(f'  one-shot:  cm run   {model} "your prompt"')
-        _err(f"  endpoint:  cm serve {model}")
+        if dispatch._serve_handler_for(pointer) is not None:
+            _err(f"  endpoint:  cm serve {model}")
         return 2
 
     weights = _ensure_present(ptr_path, prefix, model)
@@ -257,7 +279,8 @@ def _split_passthrough(argv: list[str]) -> tuple[list[str], list[str]]:
 _USAGE = (
     "usage: cm <verb> ...  (verbs: fetch, run, chat, serve, gc)\n"
     "  cm fetch [model ...]      prefetch weights now (CI), no args = all installed\n"
-    '  cm run   <model> "prompt" [-- native-engine-flags]\n'
+    '  cm run   <model> "prompt" [--verbose] [-- native-engine-flags]\n'
+    "           (--verbose: raw engine output instead of AirLLM's one-line progress)\n"
     "  cm chat  <model>          [-- native-engine-flags]\n"
     "  cm serve <model> [--host H] [--port P] [--api-key K] [-- flags]\n"
     "  cm gc [prefix]            (reclaim unreferenced cached weights)"
@@ -340,9 +363,12 @@ def main(argv: list[str] | None = None) -> int:
     if verb == "chat":
         return _cmd_chat(prefix, model, extra)
 
-    # run: remaining pre-`--` tokens are the prompt.
-    prompt = " ".join(before[1:])
-    return _cmd_run(prefix, model, prompt, extra)
+    # run: remaining pre-`--` tokens are the prompt, minus our own `--verbose` flag.
+    words = before[1:]
+    if "--verbose" in words:
+        words = [word for word in words if word != "--verbose"]
+        os.environ[dispatch.VERBOSE_ENV] = "1"
+    return _cmd_run(prefix, model, " ".join(words), extra)
 
 
 if __name__ == "__main__":
