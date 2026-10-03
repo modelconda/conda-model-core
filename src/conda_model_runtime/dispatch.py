@@ -9,9 +9,9 @@ strip the interactive banner -- is what lives here, so it cannot drift between t
 conda-FREE by construction (only ``os``/``glob``/``subprocess`` plus this package): the plugin
 imports these handlers, and so does the runtime CLI that ships to pixi. We reimplement NO inference
 -- every handler is a thin ``subprocess`` hand-off to a binary the engine package installed
-(``llama-cli``, ``mlx_lm.*``, ``vllm``, ``whisper-cli``, ``llama-mtmd-cli``, and the AirLLM
-adapter's ``conda-model-airllm``) or, for vLLM's Python API, to a small inline driver run by the
-environment's own python.
+(``llama-cli``, ``mlx_lm.*``, ``vllm``, ``whisper-cli``, ``llama-mtmd-cli``, and the adapters'
+``conda-model-airllm`` and ``conda-model-laya``) or, for vLLM's Python API, to a small inline driver
+run by the environment's own python.
 
 Message prefix: the caller sets ``MSG_PREFIX`` -- ``"conda model"`` for the plugin and ``"cm"`` for
 the manager-neutral CLI -- so diagnostics name the verb the user
@@ -21,6 +21,7 @@ actually typed. Everything else about the hand-off is identical on both sides.
 from __future__ import annotations
 
 import glob
+import json
 import os
 import subprocess
 import sys
@@ -279,7 +280,8 @@ def _run_vllm(
 # Raw engine output instead of the AirLLM adapter's status line (``--verbose`` on both front ends).
 # The variable is inherited by the adapter process, which reads it itself.
 VERBOSE_ENV = "CONDA_MODEL_VERBOSE"
-# Tells the AirLLM adapter which verb the user typed, so its notices name it (see MSG_PREFIX).
+# Tells an engine adapter (AirLLM, Laya) which verb the user typed, so its notices name it (see
+# MSG_PREFIX).
 MSG_PREFIX_ENV = "CONDA_MODEL_MSG_PREFIX"
 
 
@@ -320,6 +322,110 @@ def _run_airllm(
         return subprocess.run(argv, stdin=subprocess.DEVNULL, env=env).returncode
     except OSError as exc:
         _err(f"{MSG_PREFIX}: failed to exec conda-model-airllm: {exc}")
+        return 1
+
+
+def _laya_adapter(prefix: str) -> str | None:
+    adapter = _executable(prefix, "conda-model-laya")
+    if not adapter:
+        _err(f"{MSG_PREFIX}: conda-model-laya not found in {prefix}")
+        _err(
+            "  the engine (laya-engine -> conda-model-laya) is not installed in this environment."
+        )
+    return adapter
+
+
+def _run_laya(
+    prefix: str,
+    weights: str,
+    request: dict,
+    extra: list[str] | None = None,
+    *,
+    as_json: bool = False,
+) -> int:
+    """DECISION: hand one systemone request to the Laya adapter and print its answers.
+
+    `request` is an already-validated ``{"state", "questions"}`` dict (see ``decision``). It goes to
+    `conda-model-laya decide <prefix> <weights>` as JSON on stdin; the adapter writes the response
+    as JSON on stdout and its status line on stderr. Reading the request from stdin keeps the
+    question flags parsed in one place (this side), and keeps a long state off the argv.
+
+    The response is checked against the request before anything is printed, then shown as a table,
+    or as the raw JSON with ``as_json``. The adapter's own exit status is forwarded on failure.
+    """
+    from . import decision
+    from .exceptions import DecisionResponseError
+
+    adapter = _laya_adapter(prefix)
+    if not adapter:
+        return 1
+    if extra:
+        _err(f"{MSG_PREFIX}: extra args after -- are ignored for Laya (no engine CLI).")
+    env = dict(os.environ)
+    env[MSG_PREFIX_ENV] = MSG_PREFIX
+    argv = [adapter, "decide", prefix, weights]
+    try:
+        proc = subprocess.run(
+            argv,
+            input=json.dumps(request),
+            stdout=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            env=env,
+        )
+    except OSError as exc:
+        _err(f"{MSG_PREFIX}: failed to exec conda-model-laya: {exc}")
+        return 1
+    if proc.returncode != 0:
+        return proc.returncode
+    try:
+        response = decision.validate_response(request, json.loads(proc.stdout))
+    except json.JSONDecodeError as exc:
+        _err(f"{MSG_PREFIX}: conda-model-laya returned invalid JSON ({exc.msg})")
+        return 1
+    except DecisionResponseError as exc:
+        _err(f"{MSG_PREFIX}: conda-model-laya returned an unusable answer: {exc}")
+        return 1
+    if as_json:
+        print(json.dumps(response, indent=2, ensure_ascii=False))
+    else:
+        print(decision.format_response(response, request), end="")
+    return 0
+
+
+def _serve_laya(
+    prefix: str,
+    weights: str,
+    host: str,
+    port: str,
+    api_key: str | None,
+    extra: list[str] | None = None,
+) -> int:
+    """Serve the ``/v1/systemone`` endpoint through the Laya adapter (laya's own app).
+
+    The API key travels in the child's environment (``LAYA_API_KEY``, which laya's server reads),
+    never on its argv, where any local user could read it from the process list.
+    """
+    adapter = _laya_adapter(prefix)
+    if not adapter:
+        return 1
+    if extra:
+        _err(f"{MSG_PREFIX}: extra args after -- are ignored for Laya (no engine CLI).")
+    env = dict(os.environ)
+    env[MSG_PREFIX_ENV] = MSG_PREFIX
+    if api_key:
+        env["LAYA_API_KEY"] = api_key
+    argv = [adapter, "serve", prefix, weights, "--host", host, "--port", port]
+    _err(
+        f"{MSG_PREFIX}: serving on http://{host}:{port}/v1/systemone "
+        "(systemone; Ctrl-C to stop)"
+    )
+    try:
+        return subprocess.run(argv, env=env).returncode
+    except KeyboardInterrupt:
+        return 0
+    except OSError as exc:
+        _err(f"{MSG_PREFIX}: failed to exec conda-model-laya: {exc}")
         return 1
 
 
@@ -551,9 +657,13 @@ _ENGINE_RUNNERS = {
 # SAME llama.cpp engine (its `llama-mtmd-cli` binary). text-to-speech (llama-tts, file-out) is the
 # next slot -- a handler + one line here -- once a TTS model is pinned in the roster. This is what
 # makes the run verb modality-general without inferring or replacing the declared engine.
+#
+# decision (laya-engine) takes a systemone request dict rather than a prompt; its front ends build
+# that request through `decision` and call the handler as `(prefix, weights, request, extra)`.
 _TASK_RUNNERS = {
     ("speech-to-text", "whispercpp-engine"): _run_whispercpp,
     ("image-text-to-text", "llamacpp-engine"): _run_llamacpp_mtmd,
+    ("decision", "laya-engine"): _run_laya,
 }
 
 # Engine -> INTERACTIVE chat handler (`conda model chat`). Only the text engines with a native REPL
@@ -578,6 +688,14 @@ _ENGINE_SERVERS = {
     "vllm-engine": _serve_vllm,
 }
 
+# (Task, engine) -> serve handler for NON-TEXT tasks whose engine ships a server with its own
+# protocol. A decision model serves the `/v1/systemone` contract (not OpenAI chat), through
+# laya's own FastAPI app run by the adapter. Keyed like `_TASK_RUNNERS`: the declared pair, never an
+# inferred or substituted engine.
+_TASK_SERVERS = {
+    ("decision", "laya-engine"): _serve_laya,
+}
+
 
 def _run_handler_for(ptr: dict):
     """Resolve the pointer to a run handler, or None if this model is solve/gate-only here.
@@ -593,7 +711,12 @@ def _run_handler_for(ptr: dict):
 
 
 def _serve_handler_for(ptr: dict):
-    """Resolve a text-generation server without inferring or changing the engine."""
-    if ptr.get("task", "text-generation") != "text-generation":
-        return None
-    return _ENGINE_SERVERS.get(ptr.get("engine", ""))
+    """Resolve a server without inferring or changing the engine.
+
+    Text generation resolves through `_ENGINE_SERVERS` (OpenAI-compatible); every other task needs
+    an explicit `_TASK_SERVERS[(task, engine)]` entry, or has no serve path."""
+    task = ptr.get("task", "text-generation")
+    engine = ptr.get("engine", "")
+    if task == "text-generation":
+        return _ENGINE_SERVERS.get(engine)
+    return _TASK_SERVERS.get((task, engine))

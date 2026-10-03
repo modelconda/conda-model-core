@@ -47,6 +47,9 @@ if TYPE_CHECKING:
 
 POINTER_SCHEMA_VERSION = 2
 OWNERSHIP_RECEIPT_PREFIX = ".conda-model-owned-"
+# Formats loaded by a Python engine that could execute repo code (AirLLM's safetensors checkpoints,
+# Laya's decision checkpoints). Their pointers may never declare a `.py` file.
+PYTHON_FREE_FORMATS = frozenset({"safetensors", "laya"})
 _COMMIT_SHA = re.compile(r"[0-9a-f]{40}")
 _FILE_SHA = re.compile(r"[0-9a-f]{64}")
 
@@ -132,12 +135,12 @@ def validate_pointer(value: object) -> dict:
             raise PointerValidationError(
                 f"files[{index}].filename uses the runtime layer-shard reference prefix"
             )
-        if pointer.get("format") == "safetensors" and filename.casefold().endswith(
-            ".py"
-        ):
+        if pointer.get(
+            "format"
+        ) in PYTHON_FREE_FORMATS and filename.casefold().endswith(".py"):
             raise PointerValidationError(
-                f"files[{index}].filename is a Python file, which AirLLM would execute "
-                "(trust_remote_code); safetensors pointers must not declare Python files"
+                f"files[{index}].filename is a Python file, which a Python engine could execute "
+                f"(trust_remote_code); {pointer['format']} pointers must not declare Python files"
             )
         portable_filename = unicodedata.normalize("NFC", filename).casefold()
         if portable_filename in portable_filenames:
@@ -185,7 +188,63 @@ def validate_pointer(value: object) -> dict:
         raise PointerValidationError(
             "weights_subpath must name the single file or be empty for directory and solve-only models"
         )
+    if "layout" in pointer:
+        validate_layout(pointer["layout"], filenames)
+    if "interface" in pointer:
+        interface = pointer["interface"]
+        if not isinstance(interface, str) or not interface.strip():
+            raise PointerValidationError("interface must be a non-empty string")
     return pointer
+
+
+def validate_layout(layout: object, filenames: list[str]) -> dict[str, str]:
+    """Validate the optional ``layout`` map: declared filename -> relative POSIX subpath.
+
+    Weights are always materialized FLAT in the env (one directory, one hardlink per declared
+    filename). ``layout`` only tells an engine adapter how to arrange them for an engine that wants
+    a nested tree (e.g. ``tokenizer/tokenizer.json``); materialization never reads it. Each value has
+    one or two components, each a safe path component, and no two files (mapped or not) may land on
+    the same path or use a file path as a directory.
+    """
+    if not isinstance(layout, dict):
+        raise PointerValidationError(
+            "layout must be an object of filename -> relative path"
+        )
+    declared = set(filenames)
+    targets: dict[str, str] = {}
+    for filename, subpath in layout.items():
+        if filename not in declared:
+            raise PointerValidationError(
+                f"layout key {filename!r} is not a declared filename"
+            )
+        if not isinstance(subpath, str) or not subpath:
+            raise PointerValidationError(
+                f"layout[{filename!r}] must be a non-empty relative path"
+            )
+        parts = subpath.split("/")
+        if subpath.startswith("/") or not 1 <= len(parts) <= 2:
+            raise PointerValidationError(
+                f"layout[{filename!r}] must be a relative path of one or two components"
+            )
+        for part in parts:
+            validate_path_component(part, f"layout[{filename!r}]")
+    placed = {name: layout.get(name, name) for name in filenames}
+    directories: set[str] = set()
+    for filename, subpath in placed.items():
+        key = unicodedata.normalize("NFC", subpath).casefold()
+        if key in targets:
+            raise PointerValidationError(
+                f"layout places {filename!r} and {targets[key]!r} at the same path {subpath!r}"
+            )
+        targets[key] = filename
+        if "/" in key:
+            directories.add(key.split("/", 1)[0])
+    for directory in directories:
+        if directory in targets:
+            raise PointerValidationError(
+                f"layout uses {targets[directory]!r}'s path as a directory"
+            )
+    return placed
 
 
 def load_pointer(path: str) -> dict:

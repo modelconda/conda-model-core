@@ -7,8 +7,9 @@ verbs use the same runtime handlers as the plugin. A ``pixi.toml`` task alias
 
     pixi run model fetch [model ...]           # prefetch weights now (CI); no args = all installed
     pixi run model run   <model> "prompt"     # one-shot inference
+    pixi run model decide <model> "state" --choice dept=billing,shipping   # one decision
     pixi run model chat  <model>               # interactive REPL
-    pixi run model serve <model>               # OpenAI-compatible HTTP endpoint
+    pixi run model serve <model>               # OpenAI-compatible (or /v1/systemone) endpoint
     pixi run model gc                          # reclaim unreferenced cached weights (pixi has no hook)
 
 Mechanism for the overlapping verbs:
@@ -23,8 +24,8 @@ Step 4 is THE SAME code the plugin's ``conda model`` verb uses (``dispatch``), s
 behave identically on both sides -- including the llama-cli banner strip and the MLX chat REPL.
 
 SCOPE / ASYMMETRY WITH THE PLUGIN (documented on purpose): the shared dispatch tables cover
-text-generation (llama.cpp, MLX, vLLM, and run-only AirLLM), plus speech-to-text and vision on the
-run path. The plugin
+text-generation (llama.cpp, MLX, vLLM, and run-only AirLLM), decision (Laya: ``decide``/``run`` and
+``serve``), plus speech-to-text and vision on the run path. The plugin
 additionally carries ``search``/``list``/``info`` introspection (repodata + pointer readers that are
 genuinely conda-flavored). This CLI stays a thin run/chat/serve/gc front end; a model whose task is
 not wired prints an honest message rather than crashing. Weight fetching -- the load-bearing
@@ -37,8 +38,12 @@ import glob
 import os
 import sys
 
-from . import dispatch, ensure
-from .exceptions import ModelMaterializationError, PointerValidationError
+from . import decision, dispatch, ensure
+from .exceptions import (
+    DecisionRequestError,
+    ModelMaterializationError,
+    PointerValidationError,
+)
 from .progress import ensure_reporter
 
 # Diagnostics from the shared handlers should name the command the user typed.
@@ -191,6 +196,12 @@ def _cmd_run(prefix: str, model: str, prompt: str, extra: list[str]) -> int:
             "  file inputs or introspection use the conda-model plugin's `conda model` verb."
         )
         return 1
+    if task == decision.TASK:
+        _err(
+            f"cm: '{model}' is a decision model -- it takes a state and typed questions."
+        )
+        _err(f'  usage:  cm decide {model} "state" --choice ID=a,b,c')
+        return 2
     if task != "text-generation":
         _err(f"cm: '{model}' is a {task} model -- its file input (--image/--audio) is")
         _err(
@@ -211,6 +222,56 @@ def _cmd_run(prefix: str, model: str, prompt: str, extra: list[str]) -> int:
     return handler(prefix, weights, prompt, extra)
 
 
+def _cmd_decide(prefix: str, model: str, tokens: list[str], extra: list[str]) -> int:
+    """ONE decision: ``<state> [--choice/--score/--noul/--ask/--questions] [--json]``.
+
+    Same order as every run path: resolve the handler, validate the request, THEN materialize the
+    weights, so a typo in a question costs no download."""
+    loaded = _load_pointer(prefix, model)
+    if loaded is None:
+        return 1
+    ptr_path, pointer = loaded
+
+    task = pointer.get("task", "text-generation")
+    engine = pointer.get("engine", "")
+    if task != decision.TASK:
+        _err(f"cm: '{model}' is a {task} model, not a decision model.")
+        _err(f'  usage:  cm run {model} "your prompt"')
+        return 2
+    handler = dispatch._run_handler_for(pointer)
+    if handler is None:
+        _err(f"cm: '{model}' (decision on '{engine}') is not wired for this CLI.")
+        _err("  Decisions are wired for laya-engine.")
+        return 1
+    try:
+        request, as_json = decision.parse_cli(f"cm decide {model}", tokens)
+    except DecisionRequestError as exc:
+        _err(f"cm decide: {exc}")
+        _err(
+            f'  usage:  cm decide {model} "state"|@file|- '
+            "[--choice ID=a,b] [--score ID=lo,hi] [--noul ID=statement] "
+            "[--ask ID=text] [--questions FILE] [--json]"
+        )
+        return 2
+
+    weights = _ensure_present(ptr_path, prefix, model)
+    if not weights:
+        if weights is not None:
+            _err(f"cm: model '{model}' declares no runnable weights")
+        return 1
+    return handler(prefix, weights, request, extra, as_json=as_json)
+
+
+def _pointer_task(prefix: str, model: str) -> str | None:
+    """The installed model's task, or None if its pointer cannot be read (the verb reports why)."""
+    try:
+        ensure.validate_path_component(model, "model name")
+        path = os.path.join(prefix, "share", "conda-model", model, "conda-model.json")
+        return ensure.load_pointer(path).get("task", "text-generation")
+    except (OSError, ValueError):
+        return None
+
+
 def _cmd_chat(prefix: str, model: str, extra: list[str]) -> int:
     """INTERACTIVE chat REPL, dispatching to the engine's own REPL (llama.cpp / MLX) via the shared
     ``_ENGINE_CHAT`` table. vLLM and non-text models get an honest redirect, matching the plugin."""
@@ -221,6 +282,11 @@ def _cmd_chat(prefix: str, model: str, extra: list[str]) -> int:
 
     task = pointer.get("task", "text-generation")
     engine = pointer.get("engine", "")
+    if task == decision.TASK:
+        _err(f"cm: '{model}' is a decision model -- there's no chat mode.")
+        _err(f'  one-shot:  cm decide {model} "state" --choice ID=a,b,c')
+        _err(f"  endpoint:  cm serve  {model}          (POST /v1/systemone)")
+        return 2
     if task != "text-generation":
         _err(f"cm: '{model}' is a {task} model -- there's no chat mode. Use `run`.")
         return 2
@@ -255,8 +321,9 @@ def _cmd_serve(
     if handler is None:
         _err(f"cm: '{model}' ({task} on '{engine}') has no serve path here.")
         _err(
-            "  Serving is text-generation only and is wired for llama.cpp, MLX, and vLLM."
+            "  Serving is wired for text-generation (llama.cpp, MLX, vLLM; OpenAI-compatible)"
         )
+        _err("  and decision (laya-engine; /v1/systemone).")
         return 1
 
     weights = _ensure_present(ptr_path, prefix, model)
@@ -277,10 +344,13 @@ def _split_passthrough(argv: list[str]) -> tuple[list[str], list[str]]:
 
 
 _USAGE = (
-    "usage: cm <verb> ...  (verbs: fetch, run, chat, serve, gc)\n"
+    "usage: cm <verb> ...  (verbs: fetch, run, decide, chat, serve, gc)\n"
     "  cm fetch [model ...]      prefetch weights now (CI), no args = all installed\n"
     '  cm run   <model> "prompt" [--verbose] [-- native-engine-flags]\n'
-    "           (--verbose: raw engine output instead of AirLLM's one-line progress)\n"
+    "           (--verbose: raw engine output instead of the adapter's one-line progress)\n"
+    '  cm decide <model> "state"|@file|- [--choice ID=a,b,c] [--score ID=low,high]\n'
+    '           [--noul ID="statement"] [--ask ID="instructions"] [--questions FILE] [--json]\n'
+    "           (decision models; `cm run` on one takes the same arguments)\n"
     "  cm chat  <model>          [-- native-engine-flags]\n"
     "  cm serve <model> [--host H] [--port P] [--api-key K] [-- flags]\n"
     "  cm gc [prefix]            (reclaim unreferenced cached weights)"
@@ -338,7 +408,7 @@ def main(argv: list[str] | None = None) -> int:
     if verb == "fetch":
         return _cmd_fetch(_self_prefix(), argv[1:])
 
-    if verb not in ("run", "chat", "serve"):
+    if verb not in ("run", "decide", "chat", "serve"):
         _err(f"cm: unknown verb {verb!r}")
         _err(_USAGE)
         return 2
@@ -363,11 +433,13 @@ def main(argv: list[str] | None = None) -> int:
     if verb == "chat":
         return _cmd_chat(prefix, model, extra)
 
-    # run: remaining pre-`--` tokens are the prompt, minus our own `--verbose` flag.
+    # run/decide: remaining pre-`--` tokens are the input, minus our own `--verbose` flag.
     words = before[1:]
     if "--verbose" in words:
         words = [word for word in words if word != "--verbose"]
         os.environ[dispatch.VERBOSE_ENV] = "1"
+    if verb == "decide" or _pointer_task(prefix, model) == decision.TASK:
+        return _cmd_decide(prefix, model, words, extra)
     return _cmd_run(prefix, model, " ".join(words), extra)
 
 

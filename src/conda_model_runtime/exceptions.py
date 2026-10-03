@@ -26,5 +26,13 @@ class InsufficientDiskSpaceError(ModelMaterializationError):
         )
 
 
+class DecisionRequestError(ValueError):
+    """A decision request (state + typed questions) is malformed; the message says how to fix it."""
+
+
+class DecisionResponseError(ValueError):
+    """A decision engine returned a response that does not answer the request it was given."""
+
+
 def _gib(size: int) -> str:
     return f"{size / 1024**3:.1f} GiB"
