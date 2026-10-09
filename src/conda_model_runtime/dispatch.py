@@ -9,9 +9,8 @@ strip the interactive banner -- is what lives here, so it cannot drift between t
 conda-FREE by construction (only ``os``/``glob``/``subprocess`` plus this package): the plugin
 imports these handlers, and so does the runtime CLI that ships to pixi. We reimplement NO inference
 -- every handler is a thin ``subprocess`` hand-off to a binary the engine package installed
-(``llama-cli``, ``mlx_lm.*``, ``vllm``, ``whisper-cli``, ``llama-mtmd-cli``, and the adapters'
-``conda-model-airllm`` and ``conda-model-laya``) or, for vLLM's Python API, to a small inline driver
-run by the environment's own python.
+(``llama-cli``, ``mlx_lm.*``, ``vllm``, ``whisper-cli``, ``llama-mtmd-cli``), an adapter
+module launched with the target Python in isolated mode, or a small inline vLLM driver.
 
 Message prefix: the caller sets ``MSG_PREFIX`` -- ``"conda model"`` for the plugin and ``"cm"`` for
 the manager-neutral CLI -- so diagnostics name the verb the user
@@ -296,16 +295,16 @@ def _run_airllm(
     """ONE-SHOT delegate to AirLLM (layer-streaming inference; linux-64 and osx-arm64).
 
     `weights` is the verified model DIR (safetensors checkpoint + tokenizer/config). AirLLM has no
-    CLI of its own, so the engine package installs one: `airllm-engine` depends on the
-    `conda-model-airllm` adapter, whose console script prepares the shared layer split (lock,
+    CLI of its own: `airllm-engine` depends on the `conda-model-airllm` adapter,
+    whose module entry point prepares the shared layer split (lock,
     `.complete` marker, disk preflight, hardlink refcount), loads, and generates in one process.
-    That script is the whole contract, so neither this runtime nor conda base carries AirLLM code.
+    The target environment's Python runs that module, keeping AirLLM code out of this runtime and the Conda host.
     Run only: no chat REPL or server, because per-token latency is roughly model bytes / disk
     bandwidth.
     """
-    adapter = _executable(prefix, "conda-model-airllm")
+    adapter = _python_executable(prefix)
     if not adapter:
-        _err(f"{MSG_PREFIX}: conda-model-airllm not found in {prefix}")
+        _err(f"{MSG_PREFIX}: Python not found in {prefix}")
         _err(
             "  the engine (airllm-engine -> conda-model-airllm) is not installed in this environment."
         )
@@ -317,18 +316,23 @@ def _run_airllm(
         )
     env = dict(os.environ)
     env[MSG_PREFIX_ENV] = MSG_PREFIX
-    argv = [adapter, "run", prefix, weights, prompt]
+    argv = [adapter, "-I", "-m", "conda_model_airllm", "run", prefix, weights, prompt]
     try:
-        return subprocess.run(argv, stdin=subprocess.DEVNULL, env=env).returncode
+        status = subprocess.run(argv, stdin=subprocess.DEVNULL, env=env).returncode
+        if status:
+            _err(
+                f"{MSG_PREFIX}: AirLLM adapter failed. Ensure airllm-engine and conda-model-airllm are installed in {prefix}."
+            )
+        return status
     except OSError as exc:
-        _err(f"{MSG_PREFIX}: failed to exec conda-model-airllm: {exc}")
+        _err(f"{MSG_PREFIX}: failed to exec AirLLM module: {exc}")
         return 1
 
 
 def _laya_adapter(prefix: str) -> str | None:
-    adapter = _executable(prefix, "conda-model-laya")
+    adapter = _python_executable(prefix)
     if not adapter:
-        _err(f"{MSG_PREFIX}: conda-model-laya not found in {prefix}")
+        _err(f"{MSG_PREFIX}: Python not found in {prefix}")
         _err(
             "  the engine (laya-engine -> conda-model-laya) is not installed in this environment."
         )
@@ -346,7 +350,7 @@ def _run_laya(
     """DECISION: hand one systemone request to the Laya adapter and print its answers.
 
     `request` is an already-validated ``{"state", "questions"}`` dict (see ``decision``). It goes to
-    `conda-model-laya decide <prefix> <weights>` as JSON on stdin; the adapter writes the response
+    `python -I -m conda_model_laya decide <prefix> <weights>` as JSON on stdin; the adapter writes the response
     as JSON on stdout and its status line on stderr. Reading the request from stdin keeps the
     question flags parsed in one place (this side), and keeps a long state off the argv.
 
@@ -363,7 +367,7 @@ def _run_laya(
         _err(f"{MSG_PREFIX}: extra args after -- are ignored for Laya (no engine CLI).")
     env = dict(os.environ)
     env[MSG_PREFIX_ENV] = MSG_PREFIX
-    argv = [adapter, "decide", prefix, weights]
+    argv = [adapter, "-I", "-m", "conda_model_laya", "decide", prefix, weights]
     try:
         proc = subprocess.run(
             argv,
@@ -377,6 +381,9 @@ def _run_laya(
         _err(f"{MSG_PREFIX}: failed to exec conda-model-laya: {exc}")
         return 1
     if proc.returncode != 0:
+        _err(
+            f"{MSG_PREFIX}: Laya adapter failed. Ensure laya-engine and conda-model-laya are installed in {prefix}."
+        )
         return proc.returncode
     try:
         response = decision.validate_response(request, json.loads(proc.stdout))
@@ -415,13 +422,30 @@ def _serve_laya(
     env[MSG_PREFIX_ENV] = MSG_PREFIX
     if api_key:
         env["LAYA_API_KEY"] = api_key
-    argv = [adapter, "serve", prefix, weights, "--host", host, "--port", port]
+    argv = [
+        adapter,
+        "-I",
+        "-m",
+        "conda_model_laya",
+        "serve",
+        prefix,
+        weights,
+        "--host",
+        host,
+        "--port",
+        port,
+    ]
     _err(
         f"{MSG_PREFIX}: serving on http://{host}:{port}/v1/systemone "
         "(systemone; Ctrl-C to stop)"
     )
     try:
-        return subprocess.run(argv, env=env).returncode
+        status = subprocess.run(argv, env=env).returncode
+        if status:
+            _err(
+                f"{MSG_PREFIX}: Laya adapter failed. Ensure laya-engine and conda-model-laya are installed in {prefix}."
+            )
+        return status
     except KeyboardInterrupt:
         return 0
     except OSError as exc:
@@ -643,7 +667,7 @@ def _serve_vllm(
 # For text-gen the pointer's `engine` field drives dispatch (four engines, one task); non-text tasks
 # dispatch on `task` below. vLLM's run path is one-shot only and CUDA-box only (its GPU runtime is
 # linux-64 + CUDA), so it hands off to a tiny inline `from vllm import LLM` driver via the env python.
-# AirLLM hands off to its adapter's `conda-model-airllm` script, and is run-only BY DESIGN: it
+# AirLLM hands off to its adapter module, and is run-only BY DESIGN: it
 # streams every layer from disk per token, so it has no entry in the chat or serve tables below.
 _ENGINE_RUNNERS = {
     "llamacpp-engine": _run_llamacpp,
