@@ -41,6 +41,7 @@ import sys
 from . import decision, dispatch, ensure
 from .exceptions import (
     DecisionRequestError,
+    InvalidPromptError,
     ModelMaterializationError,
     PointerValidationError,
 )
@@ -219,7 +220,11 @@ def _cmd_run(prefix: str, model: str, prompt: str, extra: list[str]) -> int:
         if weights is not None:
             _err(f"cm: model '{model}' declares no runnable weights")
         return 1
-    return handler(prefix, weights, prompt, extra)
+    try:
+        return handler(prefix, weights, prompt, extra)
+    except InvalidPromptError as exc:
+        _err(f"cm run: {exc}")
+        return 2
 
 
 def _cmd_decide(prefix: str, model: str, tokens: list[str], extra: list[str]) -> int:

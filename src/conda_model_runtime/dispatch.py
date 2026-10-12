@@ -53,6 +53,18 @@ def _executable(prefix: str, name: str) -> str | None:
     return None
 
 
+def validate_prompt(prompt: str, engine_binary: str) -> None:
+    """Raise ``InvalidPromptError`` if ``prompt`` cannot travel on an engine's argv.
+
+    Every one-shot handler passes the prompt as an argument, and ``subprocess`` rejects an argument
+    holding a NUL byte with a bare ``ValueError`` before exec. Checking first turns that into a typed
+    error that front ends (``cm``, ``conda model``, apps such as notes-qa) catch and explain."""
+    from .exceptions import InvalidPromptError
+
+    if "\x00" in prompt:
+        raise InvalidPromptError(engine_binary)
+
+
 def _python_executable(prefix: str) -> str | None:
     """Find the prefix's Python, including the Windows prefix-root layout."""
     root_python = os.path.join(prefix, "python.exe")
@@ -99,7 +111,10 @@ def _run_llamacpp(
     so a fresh install (which pulls the LATEST llama.cpp) still runs -- the whole point of the demo.
     Interactive chat lives in ``_chat_llamacpp``; this path always has a prompt (``_cmd_run`` guards).
     ``extra`` = user's post-`--` native flags, appended so they reach the llama.cpp binary.
+
+    Raises ``InvalidPromptError`` if the prompt holds a NUL byte (see ``validate_prompt``).
     """
+    validate_prompt(prompt, "llama.cpp")
     extra = extra or []
     llama_run = _executable(prefix, "llama-run")
     llama_cli = _executable(prefix, "llama-cli")
@@ -187,7 +202,9 @@ def _run_mlx(
     """ONE-SHOT delegate to Apple MLX's ``mlx_lm.generate`` (osx-arm64). ``weights`` is the model DIR
     (safetensors + tokenizer/config), loaded with ``--model <dir>``. No reimplemented inference --
     same hand-off shape as llama.cpp. Interactive chat is ``_chat_mlx`` (``mlx_lm.chat``); this path
-    always has a prompt (``_cmd_run`` guards). ``extra`` = user's post-`--` native flags, appended."""
+    always has a prompt (``_cmd_run`` guards). ``extra`` = user's post-`--` native flags, appended.
+    Raises ``InvalidPromptError`` if the prompt holds a NUL byte."""
+    validate_prompt(prompt, "mlx_lm.generate")
     mlx_gen = _executable(prefix, "mlx_lm.generate")
     if not mlx_gen:
         _err(f"{MSG_PREFIX}: mlx_lm.generate not found in {prefix}")
@@ -245,7 +262,10 @@ def _run_vllm(
 
     NOTE: unverifiable on non-CUDA hosts (vLLM is CUDA-only); the argv/driver is asserted by tests,
     the actual generation runs on a GPU box.
+
+    Raises ``InvalidPromptError`` if the prompt holds a NUL byte.
     """
+    validate_prompt(prompt, "the vLLM driver")
     py = _python_executable(prefix)
     if not py:
         _err(
@@ -301,7 +321,10 @@ def _run_airllm(
     The target environment's Python runs that module, keeping AirLLM code out of this runtime and the Conda host.
     Run only: no chat REPL or server, because per-token latency is roughly model bytes / disk
     bandwidth.
+
+    Raises ``InvalidPromptError`` if the prompt holds a NUL byte.
     """
+    validate_prompt(prompt, "the AirLLM adapter")
     adapter = _python_executable(prefix)
     if not adapter:
         _err(f"{MSG_PREFIX}: Python not found in {prefix}")
@@ -516,7 +539,9 @@ def _run_llamacpp_mtmd(
     model DIR holding two GGUFs: the quantized model + an `mmproj` vision projector (both required to
     load a vision model). `image` is the image file (supplied via `--image`, presence-guarded by
     `_cmd_run`); `prompt` is the optional accompanying text (default to a generic 'describe').
+    Raises ``InvalidPromptError`` if the prompt holds a NUL byte.
     """
+    validate_prompt(prompt, "llama-mtmd-cli")
     mtmd = _executable(prefix, "llama-mtmd-cli")
     if not mtmd:
         _err(f"{MSG_PREFIX}: llama-mtmd-cli not found in {prefix}")

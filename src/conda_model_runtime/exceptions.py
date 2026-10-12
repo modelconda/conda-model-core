@@ -26,6 +26,21 @@ class InsufficientDiskSpaceError(ModelMaterializationError):
         )
 
 
+class InvalidPromptError(ValueError):
+    """A prompt cannot be handed to an engine binary.
+
+    Prompts travel on the engine's argv, and an OS argument string cannot hold a NUL byte. A NUL in a
+    prompt almost always means binary data leaked into it (for example a binary file read as text).
+    """
+
+    def __init__(self, engine_binary: str) -> None:
+        self.engine_binary = engine_binary
+        super().__init__(
+            f"the prompt contains a NUL byte (\\x00), so it cannot be passed to {engine_binary}. "
+            "This usually means binary data, such as a file read as text, ended up in the prompt."
+        )
+
+
 class DecisionRequestError(ValueError):
     """A decision request (state + typed questions) is malformed; the message says how to fix it."""
 
