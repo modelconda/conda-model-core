@@ -49,5 +49,11 @@ class DecisionResponseError(ValueError):
     """A decision engine returned a response that does not answer the request it was given."""
 
 
+class DecisionEngineError(RuntimeError):
+    """A decision engine could not answer: it is missing, failed to start, crashed, or the
+    installed weights are not a decision model. The message names the cause and, where the engine
+    printed one, the tail of its own log."""
+
+
 def _gib(size: int) -> str:
     return f"{size / 1024**3:.1f} GiB"

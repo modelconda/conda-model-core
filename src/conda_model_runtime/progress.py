@@ -8,8 +8,9 @@ keeps it moving through phases that report nothing (imports, a long layer). Off 
 is drawn; only ``finish`` summaries and ``note`` messages print. Colour is used only on a terminal,
 and never when ``NO_COLOR`` is set or ``TERM=dumb``.
 
-Stdlib only. Used by the runtime's front ends (download and verify lines) and imported by engine
-adapters in the environment (``conda_model_airllm``), so every line looks the same.
+Stdlib only. Used by the runtime's front ends (download and verify lines), by ``decide`` on
+llama.cpp (``dispatch._run_llamacpp_decision``), and imported by engine adapters in the environment
+(``conda_model_airllm``, ``conda_model_laya``), so every line looks the same.
 """
 
 from __future__ import annotations

@@ -24,8 +24,8 @@ Step 4 is THE SAME code the plugin's ``conda model`` verb uses (``dispatch``), s
 behave identically on both sides -- including the llama-cli banner strip and the MLX chat REPL.
 
 SCOPE / ASYMMETRY WITH THE PLUGIN (documented on purpose): the shared dispatch tables cover
-text-generation (llama.cpp, MLX, vLLM, and run-only AirLLM), decision (Laya: ``decide``/``run`` and
-``serve``), plus speech-to-text and vision on the run path. The plugin
+text-generation (llama.cpp, MLX, vLLM, and run-only AirLLM), decision (Laya or llama.cpp:
+``decide``/``run`` and ``serve``), plus speech-to-text and vision on the run path. The plugin
 additionally carries ``search``/``list``/``info`` introspection (repodata + pointer readers that are
 genuinely conda-flavored). This CLI stays a thin run/chat/serve/gc front end; a model whose task is
 not wired prints an honest message rather than crashing. Weight fetching -- the load-bearing
@@ -40,7 +40,9 @@ import sys
 
 from . import decision, dispatch, ensure
 from .exceptions import (
+    DecisionEngineError,
     DecisionRequestError,
+    DecisionResponseError,
     InvalidPromptError,
     ModelMaterializationError,
     PointerValidationError,
@@ -246,10 +248,11 @@ def _cmd_decide(prefix: str, model: str, tokens: list[str], extra: list[str]) ->
     handler = dispatch._run_handler_for(pointer)
     if handler is None:
         _err(f"cm: '{model}' (decision on '{engine}') is not wired for this CLI.")
-        _err("  Decisions are wired for laya-engine.")
+        _err("  Decisions are wired for laya-engine and llamacpp-engine.")
         return 1
     try:
         request, as_json = decision.parse_cli(f"cm decide {model}", tokens)
+        decision.check_limits(request, engine)
     except DecisionRequestError as exc:
         _err(f"cm decide: {exc}")
         _err(
@@ -264,7 +267,24 @@ def _cmd_decide(prefix: str, model: str, tokens: list[str], extra: list[str]) ->
         if weights is not None:
             _err(f"cm: model '{model}' declares no runnable weights")
         return 1
-    return handler(prefix, weights, request, extra, as_json=as_json)
+    try:
+        return handler(
+            prefix,
+            weights,
+            request,
+            extra,
+            as_json=as_json,
+            model=pointer.get("model_id", model),
+        )
+    except DecisionRequestError as exc:
+        _err(f"cm decide: {exc}")
+        return 2
+    except DecisionEngineError as exc:
+        _err(f"cm decide: {exc}")
+        return 1
+    except DecisionResponseError as exc:
+        _err(f"cm decide: the engine returned an unusable answer: {exc}")
+        return 1
 
 
 def _pointer_task(prefix: str, model: str) -> str | None:
@@ -328,7 +348,7 @@ def _cmd_serve(
         _err(
             "  Serving is wired for text-generation (llama.cpp, MLX, vLLM; OpenAI-compatible)"
         )
-        _err("  and decision (laya-engine; /v1/systemone).")
+        _err("  and decision (laya-engine, llamacpp-engine; /v1/systemone).")
         return 1
 
     weights = _ensure_present(ptr_path, prefix, model)
@@ -336,7 +356,11 @@ def _cmd_serve(
         if weights is not None:
             _err(f"cm: model '{model}' declares no runnable weights")
         return 1
-    return handler(prefix, weights, host, port, api_key, extra)
+    try:
+        return handler(prefix, weights, host, port, api_key, extra)
+    except DecisionEngineError as exc:
+        _err(f"cm serve: {exc}")
+        return 1
 
 
 def _split_passthrough(argv: list[str]) -> tuple[list[str], list[str]]:

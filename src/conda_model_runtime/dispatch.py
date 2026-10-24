@@ -9,8 +9,13 @@ strip the interactive banner -- is what lives here, so it cannot drift between t
 conda-FREE by construction (only ``os``/``glob``/``subprocess`` plus this package): the plugin
 imports these handlers, and so does the runtime CLI that ships to pixi. We reimplement NO inference
 -- every handler is a thin ``subprocess`` hand-off to a binary the engine package installed
-(``llama-cli``, ``mlx_lm.*``, ``vllm``, ``whisper-cli``, ``llama-mtmd-cli``), an adapter
-module launched with the target Python in isolated mode, or a small inline vLLM driver.
+(``llama-cli``, ``llama-server``, ``mlx_lm.*``, ``vllm``, ``whisper-cli``, ``llama-mtmd-cli``), an
+adapter module launched with the target Python in isolated mode, or a small inline vLLM driver.
+
+The one exception is ``decide`` on llama.cpp: llama.cpp ships no one-shot decision CLI, so it runs
+a temporary ``llama-server`` for one request (``llama_server.TransientServer``). Both decision paths
+(that one and the Laya adapter) raise the typed ``Decision*Error``s from ``exceptions``, which the
+front ends catch, and both end with the same ``✓ <model>  N questions answered in Xs`` line.
 
 Message prefix: the caller sets ``MSG_PREFIX`` -- ``"conda model"`` for the plugin and ``"cm"`` for
 the manager-neutral CLI -- so diagnostics name the verb the user
@@ -24,6 +29,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 
 # Set by the front end before dispatching (see module docstring). Default keeps the plugin's text.
 MSG_PREFIX: str = "conda model"
@@ -352,14 +358,30 @@ def _run_airllm(
         return 1
 
 
-def _laya_adapter(prefix: str) -> str | None:
+def _laya_adapter(prefix: str) -> str:
+    """The target environment's Python, which runs the Laya adapter module.
+
+    Raises ``DecisionEngineError`` if the environment has none (the engine is not installed). Both
+    front ends catch it for ``decide``/``run`` and for ``serve``."""
+    from .exceptions import DecisionEngineError
+
     adapter = _python_executable(prefix)
     if not adapter:
-        _err(f"{MSG_PREFIX}: Python not found in {prefix}")
-        _err(
-            "  the engine (laya-engine -> conda-model-laya) is not installed in this environment."
+        raise DecisionEngineError(
+            f"Python not found in {prefix}: the engine (laya-engine -> conda-model-laya) "
+            "is not installed in this environment"
         )
     return adapter
+
+
+def _adapter_failure(status: int, prefix: str) -> str:
+    """Why the Laya adapter failed, from its exit status. Its own message is already on stderr."""
+    if status < 0:
+        return f"conda-model-laya was stopped by signal {-status}"
+    return (
+        f"conda-model-laya failed (exit status {status}). "
+        f"Ensure laya-engine and conda-model-laya are installed in {prefix}."
+    )
 
 
 def _run_laya(
@@ -369,23 +391,31 @@ def _run_laya(
     extra: list[str] | None = None,
     *,
     as_json: bool = False,
+    model: str | None = None,
 ) -> int:
     """DECISION: hand one systemone request to the Laya adapter and print its answers.
 
     `request` is an already-validated ``{"state", "questions"}`` dict (see ``decision``). It goes to
     `python -I -m conda_model_laya decide <prefix> <weights>` as JSON on stdin; the adapter writes the response
-    as JSON on stdout and its status line on stderr. Reading the request from stdin keeps the
-    question flags parsed in one place (this side), and keeps a long state off the argv.
+    as JSON on stdout and its ``✓`` status line on stderr. Reading the request from stdin keeps the
+    question flags parsed in one place (this side), and keeps a long state off the argv. ``model``
+    is accepted for the shared handler signature; the adapter reads the name from the pointer.
 
     The response is checked against the request before anything is printed, then shown as a table,
-    or as the raw JSON with ``as_json``. The adapter's own exit status is forwarded on failure.
+    or as the raw JSON with ``as_json``.
+
+    Raises ``DecisionEngineError`` (no Python in the environment, the adapter could not start, or
+    it exited non-zero) and ``DecisionResponseError`` (invalid JSON, or an answer that does not fit
+    the request), like ``_run_llamacpp_decision``. The adapter exits 1 for every failure it
+    reports itself (a pointer or layout problem, a request it rejects) after printing its own
+    message, 1 for an uncaught traceback, and 2 for an argv it does not understand (a runtime and
+    adapter that do not match). The request was validated here before the hand-off, so no status
+    means a request error: every non-zero status is an engine error.
     """
     from . import decision
-    from .exceptions import DecisionResponseError
+    from .exceptions import DecisionEngineError, DecisionResponseError
 
     adapter = _laya_adapter(prefix)
-    if not adapter:
-        return 1
     if extra:
         _err(f"{MSG_PREFIX}: extra args after -- are ignored for Laya (no engine CLI).")
     env = dict(os.environ)
@@ -401,25 +431,21 @@ def _run_laya(
             env=env,
         )
     except OSError as exc:
-        _err(f"{MSG_PREFIX}: failed to exec conda-model-laya: {exc}")
-        return 1
+        raise DecisionEngineError(f"could not start conda-model-laya: {exc}") from exc
     if proc.returncode != 0:
-        _err(
-            f"{MSG_PREFIX}: Laya adapter failed. Ensure laya-engine and conda-model-laya are installed in {prefix}."
-        )
-        return proc.returncode
+        raise DecisionEngineError(_adapter_failure(proc.returncode, prefix))
     try:
-        response = decision.validate_response(request, json.loads(proc.stdout))
+        raw = json.loads(proc.stdout)
     except json.JSONDecodeError as exc:
-        _err(f"{MSG_PREFIX}: conda-model-laya returned invalid JSON ({exc.msg})")
-        return 1
+        raise DecisionResponseError(
+            f"conda-model-laya returned invalid JSON ({exc.msg})"
+        ) from exc
+    try:
+        response = decision.validate_response(request, raw)
     except DecisionResponseError as exc:
-        _err(f"{MSG_PREFIX}: conda-model-laya returned an unusable answer: {exc}")
-        return 1
-    if as_json:
-        print(json.dumps(response, indent=2, ensure_ascii=False))
-    else:
-        print(decision.format_response(response, request), end="")
+        # The front ends already say "the engine returned an unusable answer"; name the engine.
+        raise DecisionResponseError(f"conda-model-laya: {exc}") from exc
+    _print_decision(response, request, as_json)
     return 0
 
 
@@ -435,10 +461,11 @@ def _serve_laya(
 
     The API key travels in the child's environment (``LAYA_API_KEY``, which laya's server reads),
     never on its argv, where any local user could read it from the process list.
+
+    Raises ``DecisionEngineError`` if the environment has no Python (see ``_laya_adapter``); both
+    serve front ends catch it, as they do for ``_serve_llamacpp_decision``.
     """
     adapter = _laya_adapter(prefix)
-    if not adapter:
-        return 1
     if extra:
         _err(f"{MSG_PREFIX}: extra args after -- are ignored for Laya (no engine CLI).")
     env = dict(os.environ)
@@ -474,6 +501,110 @@ def _serve_laya(
     except OSError as exc:
         _err(f"{MSG_PREFIX}: failed to exec conda-model-laya: {exc}")
         return 1
+
+
+def _print_decision(response: dict, request: dict, as_json: bool) -> None:
+    from . import decision
+
+    if as_json:
+        print(json.dumps(response, indent=2, ensure_ascii=False))
+    else:
+        print(decision.format_response(response, request), end="")
+
+
+def _run_llamacpp_decision(
+    prefix: str,
+    weights: str,
+    request: dict,
+    extra: list[str] | None = None,
+    *,
+    as_json: bool = False,
+    model: str | None = None,
+) -> int:
+    """DECISION on llama.cpp: answer one systemone request with a temporary ``llama-server``.
+
+    The request is checked against llama-server's caps before anything starts, sent in the shape
+    the server takes (``decision.systemone_body``), and the answer is validated against the
+    ORIGINAL request before it is printed (a table, or JSON with ``as_json``). The server runs on
+    a free loopback port and is always stopped (``llama_server.TransientServer``). ``extra`` (the
+    user's post-``--`` flags) goes to llama-server after ours, so it can override them.
+
+    Progress is one ``progress.StatusLine`` named ``model`` (the pointer's ``model_id``; the GGUF
+    file's stem if a caller gives none), ending in the same ``✓ <model>  N questions answered in
+    Xs`` summary the Laya adapter prints. Off a terminal only that summary prints. With
+    ``--verbose`` / ``CONDA_MODEL_VERBOSE=1`` the line is off and llama-server's own log shows.
+
+    Raises ``DecisionRequestError`` (over a cap, or the server's 400), ``DecisionEngineError`` (no
+    llama-server, not a decision model, failed start or crash) and ``DecisionResponseError`` (an
+    answer that does not fit the request). Front ends catch all three.
+    """
+    from . import decision, llama_server
+    from .exceptions import DecisionEngineError
+    from .progress import StatusLine
+
+    server = _executable(prefix, "llama-server")
+    if not server:
+        raise DecisionEngineError(
+            f"llama-server not found in {prefix}: the engine (llamacpp-engine -> llama.cpp) "
+            "is not installed in this environment"
+        )
+    decision.check_limits(request, "llamacpp-engine")
+    body = decision.systemone_body(request)
+    verbose = verbose_enabled()
+    name = model or os.path.splitext(os.path.basename(weights))[0]
+    line = StatusLine(name, sys.stderr, enabled=not verbose)
+    started = time.monotonic()
+    line.set("loading model…", since=started, force=True)
+    line.start()
+    try:
+        with llama_server.TransientServer(
+            server, weights, extra, verbose=verbose
+        ) as srv:
+            line.set("deciding…", since=time.monotonic(), force=True)
+            raw = srv.decide(body)
+        response = decision.validate_response(request, raw)
+        line.finish(_answered(len(request["questions"]), time.monotonic() - started))
+    finally:
+        line.clear()  # no-op after finish(); erases the live line before an error message
+    _print_decision(response, request, as_json)
+    return 0
+
+
+def _answered(count: int, seconds: float) -> str:
+    """The decision summary after ``✓ <model>``, worded as the Laya adapter words it."""
+    from .progress import fmt_elapsed
+
+    noun = "question" if count == 1 else "questions"
+    return f"{count} {noun} answered in {fmt_elapsed(seconds)}"
+
+
+def _serve_llamacpp_decision(
+    prefix: str,
+    weights: str,
+    host: str,
+    port: str,
+    api_key: str | None,
+    extra: list[str] | None = None,
+) -> int:
+    """Serve a GGUF decision model on llama-server's own ``/v1/systemone`` endpoint.
+
+    Same hand-off as ``_serve_llamacpp`` plus the model-dependent flags from the GGUF header
+    (``llama_server.decision_server_args``). Raises ``DecisionEngineError`` if the weights are not a
+    decision model."""
+    from . import llama_server
+
+    if not _executable(prefix, "llama-server"):
+        return _serve_llamacpp(prefix, weights, host, port, api_key, extra)
+    return _serve_llamacpp(
+        prefix,
+        weights,
+        host,
+        port,
+        api_key,
+        [*llama_server.decision_server_args(weights), *(extra or [])],
+        endpoint=llama_server.ENDPOINT,
+        protocol="systemone",
+    )
 
 
 def _run_whispercpp(
@@ -589,8 +720,14 @@ def _serve_llamacpp(
     port: str,
     api_key: str | None,
     extra: list[str] | None = None,
+    *,
+    endpoint: str = "/v1",
+    protocol: str = "OpenAI-compatible",
 ) -> int:
-    """Hand off to llama.cpp's own OpenAI-compatible server (`llama-server`). No reimplemented server."""
+    """Hand off to llama.cpp's own server (`llama-server`). No reimplemented server.
+
+    Text generation serves the OpenAI-compatible `/v1`; a decision model serves `/v1/systemone`
+    through `_serve_llamacpp_decision`, which passes its own `endpoint` and `protocol`."""
     llama_server = _executable(prefix, "llama-server")
     if not llama_server:
         _err(f"{MSG_PREFIX}: llama-server not found in {prefix}")
@@ -603,7 +740,7 @@ def _serve_llamacpp(
         argv += ["--api-key", api_key]
     argv += extra or []  # verbatim native flags after `--` (e.g. -c 8192, --parallel 4)
     _err(
-        f"{MSG_PREFIX}: serving on http://{host}:{port}/v1 (OpenAI-compatible; Ctrl-C to stop)"
+        f"{MSG_PREFIX}: serving on http://{host}:{port}{endpoint} ({protocol}; Ctrl-C to stop)"
     )
     try:
         return subprocess.run(argv).returncode
@@ -707,12 +844,16 @@ _ENGINE_RUNNERS = {
 # next slot -- a handler + one line here -- once a TTS model is pinned in the roster. This is what
 # makes the run verb modality-general without inferring or replacing the declared engine.
 #
-# decision (laya-engine) takes a systemone request dict rather than a prompt; its front ends build
-# that request through `decision` and call the handler as `(prefix, weights, request, extra)`.
+# decision takes a systemone request dict rather than a prompt; its front ends build that request
+# through `decision` and call the handler as `(prefix, weights, request, extra, as_json=...,
+# model=<model_id>)`. Two engines answer it: the interim Laya adapter, and llama.cpp's llama-server
+# (GGUF decision models, llama.cpp 0.6.0+). Both handlers raise the typed Decision* errors; front
+# ends catch them.
 _TASK_RUNNERS = {
     ("speech-to-text", "whispercpp-engine"): _run_whispercpp,
     ("image-text-to-text", "llamacpp-engine"): _run_llamacpp_mtmd,
     ("decision", "laya-engine"): _run_laya,
+    ("decision", "llamacpp-engine"): _run_llamacpp_decision,
 }
 
 # Engine -> INTERACTIVE chat handler (`conda model chat`). Only the text engines with a native REPL
@@ -739,10 +880,11 @@ _ENGINE_SERVERS = {
 
 # (Task, engine) -> serve handler for NON-TEXT tasks whose engine ships a server with its own
 # protocol. A decision model serves the `/v1/systemone` contract (not OpenAI chat), through
-# laya's own FastAPI app run by the adapter. Keyed like `_TASK_RUNNERS`: the declared pair, never an
-# inferred or substituted engine.
+# laya's own FastAPI app run by the adapter, or llama-server's own endpoint for a GGUF decision
+# model. Keyed like `_TASK_RUNNERS`: the declared pair, never an inferred or substituted engine.
 _TASK_SERVERS = {
     ("decision", "laya-engine"): _serve_laya,
+    ("decision", "llamacpp-engine"): _serve_llamacpp_decision,
 }
 
 

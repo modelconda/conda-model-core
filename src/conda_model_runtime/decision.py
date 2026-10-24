@@ -12,9 +12,18 @@ caller wrote. The request and response follow the ``/v1/systemone`` shape::
                                    "confidence": float, ...}, ...}, ...}
 
 This module is the ONLY place that shape is defined. ``cm decide`` and ``conda model decide`` build
-and validate a request here, the engine adapter (``conda-model-laya``) validates it again before
-loading anything, and the runtime validates the adapter's response before printing it. It is
-contract only: stdlib, no engine code, and no knowledge of which engine answers.
+and validate a request here, the engine (the ``conda-model-laya`` adapter, or llama.cpp's
+``llama-server``) validates it again, and the runtime validates the engine's response before
+printing it. It is contract only: stdlib, no engine code. The one engine-aware piece is
+``limits_for``, the per-engine caps a request is checked against before an engine is started.
+
+A choice question's ``criteria`` may be a list of labels or an object of label -> description. A
+description may be any JSON value (text, an object, null); engines pass it to the model as given.
+``systemone_body`` turns the list form into the object form that llama-server requires, and
+lowercases noul ``criteria`` keys, since llama-server reads only ``"true"`` and ``"false"``. Those
+keys are case-insensitive, so validation refuses two that differ only in case, for every engine.
+Responses may carry extra fields (``model``, ``usage``, ``routing``); they are kept as they are. A
+noul answer may omit ``confidence`` (llama-server does): the table then shows ``|2p - 1|``.
 
 CLI input (shared by both front ends through ``add_arguments``)::
 
@@ -35,7 +44,7 @@ import argparse
 import json
 import math
 import sys
-from typing import TYPE_CHECKING, NoReturn
+from typing import TYPE_CHECKING, NamedTuple, NoReturn
 
 from .exceptions import DecisionRequestError, DecisionResponseError
 
@@ -52,6 +61,69 @@ MAX_CHOICE_CRITERIA = 255
 # A score is an expected index over ordered levels, which needs at least two levels to mean anything.
 MIN_SCORE_LEVELS = 2
 _NOUL_KEYS = frozenset({"true", "false"})
+
+
+class DecisionLimits(NamedTuple):
+    """The caps an engine puts on one question, checked before the engine is started."""
+
+    max_choice_options: int
+    max_score_levels: int | None  # None: no cap beyond MIN_SCORE_LEVELS
+
+
+# llama-server (tools/server/server-decision.cpp, llama.cpp 0.6.0) takes 2-10 score levels and at
+# most 255 choice options; some model types allow fewer options, which the server reports as a 400.
+_ENGINE_LIMITS = {
+    "laya-engine": DecisionLimits(MAX_CHOICE_CRITERIA, None),
+    "llamacpp-engine": DecisionLimits(MAX_CHOICE_CRITERIA, 10),
+}
+
+
+def limits_for(engine: str) -> DecisionLimits:
+    """The per-question caps of a decision engine (the contract's own caps for an unknown one)."""
+    return _ENGINE_LIMITS.get(engine, DecisionLimits(MAX_CHOICE_CRITERIA, None))
+
+
+def check_limits(request: dict, engine: str) -> None:
+    """Raise ``DecisionRequestError`` if a validated request exceeds ``engine``'s caps."""
+    limits = limits_for(engine)
+    for qid, question in request["questions"].items():
+        criteria = question.get("criteria")
+        if question["type"] == "choice" and len(criteria) > limits.max_choice_options:
+            raise DecisionRequestError(
+                f"question {qid!r}: {engine} takes at most {limits.max_choice_options} options "
+                f"per choice question, got {len(criteria)}"
+            )
+        if (
+            question["type"] == "score"
+            and limits.max_score_levels is not None
+            and len(criteria) > limits.max_score_levels
+        ):
+            raise DecisionRequestError(
+                f"question {qid!r}: {engine} takes at most {limits.max_score_levels} score "
+                f"levels, got {len(criteria)}"
+            )
+
+
+def systemone_body(request: dict) -> dict:
+    """The validated request as llama-server's ``/v1/systemone`` takes it.
+
+    List-shaped choice criteria become an object of ``label -> null``, and noul criteria keys are
+    lowercased (llama-server reads only ``"true"`` and ``"false"``). Lowercasing cannot merge two
+    keys: ``validate_request`` already refused criteria whose keys differ only in case. The caller
+    keeps ``request`` itself, unchanged, for validating the answer.
+    """
+    questions = {}
+    for qid, question in request["questions"].items():
+        criteria = question.get("criteria")
+        if question["type"] == "choice" and isinstance(criteria, list):
+            question = {**question, "criteria": dict.fromkeys(criteria)}
+        elif question["type"] == "noul" and isinstance(criteria, dict):
+            question = {
+                **question,
+                "criteria": {key.lower(): value for key, value in criteria.items()},
+            }
+        questions[qid] = question
+    return {**request, "questions": questions}
 
 
 # --- state ------------------------------------------------------------------------------------
@@ -275,15 +347,35 @@ def _check_score(qid: str, criteria: object) -> None:
 
 
 def _check_noul(qid: str, criteria: object) -> None:
+    """Noul criteria are optional; when given, an object keyed ``true``/``false`` in any case.
+
+    Keys are case-insensitive (Laya folds them, and ``systemone_body`` lowercases them for
+    llama-server), so two keys that differ only in case would name the same answer twice and one
+    description would be lost. Both engines refuse such a request here, before anything is sent."""
     if criteria is None:
         return
-    if not isinstance(criteria, dict) or not {str(k).lower() for k in criteria} <= (
-        _NOUL_KEYS
-    ):
+    keys = (
+        {str(key).lower() for key in criteria} if isinstance(criteria, dict) else None
+    )
+    if keys is None or not keys <= _NOUL_KEYS:
         raise DecisionRequestError(
             f"question {qid!r}: a noul question's optional 'criteria' is an object keyed "
             "only 'true'/'false'"
         )
+    if len(keys) < len(criteria):  # cheap check; name the collisions only on failure
+        _refuse_case_collisions(qid, criteria)
+
+
+def _refuse_case_collisions(qid: str, keys: Iterable[object]) -> NoReturn:
+    """Raise ``DecisionRequestError`` naming the keys that are the same key ignoring case."""
+    groups: dict[str, list[str]] = {}
+    for key in keys:
+        groups.setdefault(str(key).lower(), []).append(repr(key))
+    same = "; ".join(" and ".join(g) for g in groups.values() if len(g) > 1)
+    raise DecisionRequestError(
+        f"question {qid!r}: criteria keys are case-insensitive, so {same} are the same key; "
+        "give each key once"
+    )
 
 
 def validate_request(request: object) -> dict:
@@ -362,16 +454,21 @@ def validate_response(request: dict, response: object) -> dict:
             raise DecisionResponseError(
                 f"question {qid!r} is a {qtype} question but was answered as {answer.get('type')!r}"
             )
-        if not _probability(answer.get("confidence")):
-            raise DecisionResponseError(
-                f"question {qid!r}: the answer has no confidence in [0, 1]"
-            )
         if qtype == "noul":
             if not _probability(answer.get("noul")):
                 raise DecisionResponseError(
                     f"question {qid!r}: the noul answer has no probability in [0, 1]"
                 )
+            # llama-server answers a noul with its probability only.
+            if "confidence" in answer and not _probability(answer["confidence"]):
+                raise DecisionResponseError(
+                    f"question {qid!r}: the answer's confidence is not in [0, 1]"
+                )
             continue
+        if not _probability(answer.get("confidence")):
+            raise DecisionResponseError(
+                f"question {qid!r}: the answer has no confidence in [0, 1]"
+            )
         probabilities = answer.get("probabilities")
         if not isinstance(probabilities, dict) or not all(
             _probability(p) for p in probabilities.values()
@@ -409,7 +506,12 @@ def validate_response(request: dict, response: object) -> dict:
 
 def _confidence(answer: dict) -> float:
     calibrated = answer.get("answer_confidence")
-    return calibrated if _probability(calibrated) else answer["confidence"]
+    if _probability(calibrated):
+        return calibrated
+    if "confidence" in answer:
+        return answer["confidence"]
+    # A noul answer without a confidence: its distance from a coin flip.
+    return abs(2 * answer["noul"] - 1)
 
 
 def _answer_cells(qid: str, question: dict | None, answer: dict) -> tuple[str, str]:
