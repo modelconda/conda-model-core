@@ -3,21 +3,13 @@
 from __future__ import annotations
 
 import io
-import re
 import time
 
 import pytest
 from conda_model_runtime import progress
 from conda_model_runtime.progress import ERASE_LINE, StatusLine
 
-_ANSI_STYLE = re.compile(r"\x1b\[[0-9;]*m")
-
-
-class _Terminal(io.StringIO):
-    """A text stream that claims to be a terminal."""
-
-    def isatty(self) -> bool:
-        return True
+from tests.helpers import ANSI_STYLE, Terminal
 
 
 @pytest.fixture(autouse=True)
@@ -66,8 +58,8 @@ def test_bar(done, total, expected):
 # --- rendering -------------------------------------------------------------------------------------
 
 
-def _line(**kwargs) -> tuple[StatusLine, _Terminal]:
-    stream = _Terminal()
+def _line(**kwargs) -> tuple[StatusLine, Terminal]:
+    stream = Terminal()
     return StatusLine("tiny", stream, **kwargs), stream
 
 
@@ -118,8 +110,8 @@ def test_colour_is_used_on_a_terminal():
     line.set("token 1", done=1, total=2, detail="d")
 
     assert line.color
-    assert _ANSI_STYLE.search(stream.getvalue())
-    plain = _ANSI_STYLE.sub("", stream.getvalue())
+    assert ANSI_STYLE.search(stream.getvalue())
+    plain = ANSI_STYLE.sub("", stream.getvalue())
     assert plain.startswith(ERASE_LINE) and " tiny  token 1 " in plain
 
 
@@ -132,7 +124,7 @@ def test_no_color_and_dumb_terminals_suppress_colour(monkeypatch, name, value):
 
     assert line.live and not line.color
     assert "\x1b[" in stream.getvalue()  # still redrawn in place ...
-    assert not _ANSI_STYLE.search(stream.getvalue())  # ... but never coloured
+    assert not ANSI_STYLE.search(stream.getvalue())  # ... but never coloured
     assert stream.getvalue().endswith("✓ tiny  done\n")
 
 
@@ -144,7 +136,7 @@ def test_redraws_are_throttled_unless_forced():
     line.set("d", force=True)
 
     labels = [
-        _ANSI_STYLE.sub("", frame).split()[2] for frame in _frames(stream.getvalue())
+        ANSI_STYLE.sub("", frame).split()[2] for frame in _frames(stream.getvalue())
     ]
     assert labels == ["a", "d"]
 
