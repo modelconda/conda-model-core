@@ -358,6 +358,53 @@ def _run_airllm(
         return 1
 
 
+def _run_diffusers(
+    prefix: str,
+    weights: str,
+    prompt: str,
+    output: str | None = None,
+    extra: list[str] | None = None,
+) -> int:
+    """TEXT-TO-IMAGE: hand one prompt to the diffusers adapter, which writes one PNG.
+
+    `weights` is the verified flat model DIR; the adapter arranges it into the diffusers pipeline
+    tree from the pointer's `layout`, loads it hard-offline and writes the image. `output` is the
+    PNG path the user asked for (``-o``), passed as an absolute path; without it the adapter names
+    the file itself in the current directory (``<model>-<UTC time>-<seed>.png``), because only it
+    knows the seed. The adapter prints only the written path on stdout.
+
+    Everything after ``--`` goes to the adapter unchanged (``--seed``, ``--steps``, ``--width``,
+    ``--height``, ``--guidance``, ``--negative-prompt``, ``--no-offload``); it rejects anything else.
+
+    Raises ``InvalidPromptError`` if the prompt holds a NUL byte.
+    """
+    validate_prompt(prompt, "the diffusers adapter")
+    adapter = _python_executable(prefix)
+    if not adapter:
+        _err(f"{MSG_PREFIX}: Python not found in {prefix}")
+        _err(
+            "  the engine (diffusers-engine -> conda-model-diffusers) is not installed in this environment."
+        )
+        return 1
+    env = dict(os.environ)
+    env[MSG_PREFIX_ENV] = MSG_PREFIX
+    argv = [adapter, "-I", "-m", "conda_model_diffusers", "generate"]
+    argv += [prefix, weights, prompt]
+    if output:
+        argv += ["--output", os.path.abspath(output)]
+    argv += list(extra or [])
+    try:
+        status = subprocess.run(argv, stdin=subprocess.DEVNULL, env=env).returncode
+    except OSError as exc:
+        _err(f"{MSG_PREFIX}: failed to exec the diffusers module: {exc}")
+        return 1
+    if status:
+        _err(
+            f"{MSG_PREFIX}: diffusers adapter failed. Ensure diffusers-engine and conda-model-diffusers are installed in {prefix}."
+        )
+    return status
+
+
 def _laya_adapter(prefix: str) -> str:
     """The target environment's Python, which runs the Laya adapter module.
 
@@ -849,12 +896,20 @@ _ENGINE_RUNNERS = {
 # model=<model_id>)`. Two engines answer it: the interim Laya adapter, and llama.cpp's llama-server
 # (GGUF decision models, llama.cpp 0.6.0+). Both handlers raise the typed Decision* errors; front
 # ends catch them.
+#
+# text-to-image is file-out: its front ends call the handler as `(prefix, weights, prompt, output,
+# extra)`, where `output` is the optional PNG path (`-o`). diffusers-engine runs the stock diffusers
+# library through the conda-model-diffusers adapter.
 _TASK_RUNNERS = {
     ("speech-to-text", "whispercpp-engine"): _run_whispercpp,
     ("image-text-to-text", "llamacpp-engine"): _run_llamacpp_mtmd,
     ("decision", "laya-engine"): _run_laya,
     ("decision", "llamacpp-engine"): _run_llamacpp_decision,
+    ("text-to-image", "diffusers-engine"): _run_diffusers,
 }
+
+# The task whose run verb writes an image file instead of printing text (``-o/--output``).
+TEXT_TO_IMAGE = "text-to-image"
 
 # Engine -> INTERACTIVE chat handler (`conda model chat`). Only the text engines with a native REPL
 # appear: llama.cpp (llama-run/llama-cli) and MLX (mlx_lm.chat). vLLM has no REPL (its interactive

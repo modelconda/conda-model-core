@@ -48,8 +48,8 @@ if TYPE_CHECKING:
 POINTER_SCHEMA_VERSION = 2
 OWNERSHIP_RECEIPT_PREFIX = ".conda-model-owned-"
 # Formats loaded by a Python engine that could execute repo code (AirLLM's safetensors checkpoints,
-# Laya's decision checkpoints). Their pointers may never declare a `.py` file.
-PYTHON_FREE_FORMATS = frozenset({"safetensors", "laya"})
+# Laya's decision checkpoints, diffusers pipelines). Their pointers may never declare a `.py` file.
+PYTHON_FREE_FORMATS = frozenset({"safetensors", "laya", "diffusers"})
 _COMMIT_SHA = re.compile(r"[0-9a-f]{40}")
 _FILE_SHA = re.compile(r"[0-9a-f]{64}")
 

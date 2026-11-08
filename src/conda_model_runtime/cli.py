@@ -25,7 +25,8 @@ behave identically on both sides -- including the llama-cli banner strip and the
 
 SCOPE / ASYMMETRY WITH THE PLUGIN (documented on purpose): the shared dispatch tables cover
 text-generation (llama.cpp, MLX, vLLM, and run-only AirLLM), decision (Laya or llama.cpp:
-``decide``/``run`` and ``serve``), plus speech-to-text and vision on the run path. The plugin
+``decide``/``run`` and ``serve``), text-to-image (diffusers; ``run -o out.png``), plus
+speech-to-text and vision on the run path. The plugin
 additionally carries ``search``/``list``/``info`` introspection (repodata + pointer readers that are
 genuinely conda-flavored). This CLI stays a thin run/chat/serve/gc front end; a model whose task is
 not wired prints an honest message rather than crashing. Weight fetching -- the load-bearing
@@ -178,10 +179,17 @@ def _cmd_fetch(prefix: str, models: list[str]) -> int:
     return 1 if failed else 0
 
 
-def _cmd_run(prefix: str, model: str, prompt: str, extra: list[str]) -> int:
-    """ONE-SHOT run, dispatching on the pointer's engine/task (text-gen, ASR, vision) via the shared
-    tables. This CLI takes prompt text positionally; --image/--audio inputs stay on the conda plugin
-    (the pixi demo exercises text-gen)."""
+def _cmd_run(
+    prefix: str,
+    model: str,
+    prompt: str,
+    extra: list[str],
+    output: str | None = None,
+) -> int:
+    """ONE-SHOT run, dispatching on the pointer's engine/task (text-gen, text-to-image, ASR, vision)
+    via the shared tables. This CLI takes prompt text positionally; --image/--audio inputs stay on
+    the conda plugin (the pixi demo exercises text-gen). ``output`` is the PNG path (``-o``) for a
+    text-to-image model."""
     loaded = _load_pointer(prefix, model)
     if loaded is None:
         return 1
@@ -193,17 +201,36 @@ def _cmd_run(prefix: str, model: str, prompt: str, extra: list[str]) -> int:
         engine = pointer.get("engine", "")
         _err(f"cm: '{model}' ({task} on '{engine}') is not wired for this CLI.")
         _err(
-            "  This manager-neutral runner covers text-generation (llama.cpp, MLX, vLLM, AirLLM). For ASR/vision"
+            "  This manager-neutral runner covers text-generation (llama.cpp, MLX, vLLM, AirLLM) and"
         )
         _err(
-            "  file inputs or introspection use the conda-model plugin's `conda model` verb."
+            "  text-to-image (diffusers). For ASR/vision file inputs or introspection use the"
         )
+        _err("  conda-model plugin's `conda model` verb.")
         return 1
     if task == decision.TASK:
         _err(
             f"cm: '{model}' is a decision model -- it takes a state and typed questions."
         )
         _err(f'  usage:  cm decide {model} "state" --choice ID=a,b,c')
+        return 2
+    if task == dispatch.TEXT_TO_IMAGE:
+        if not prompt:
+            _err(f"cm: '{model}' needs a prompt (it writes one image per run).")
+            _err(f'  usage:  cm run {model} "a red fox in snow" [-o fox.png]')
+            return 2
+        weights = _ensure_present(ptr_path, prefix, model)
+        if not weights:
+            if weights is not None:
+                _err(f"cm: model '{model}' declares no runnable weights")
+            return 1
+        try:
+            return handler(prefix, weights, prompt, output, extra)
+        except InvalidPromptError as exc:
+            _err(f"cm run: {exc}")
+            return 2
+    if output is not None:
+        _err(f"cm: -o/--output is only for text-to-image models; '{model}' is {task}.")
         return 2
     if task != "text-generation":
         _err(f"cm: '{model}' is a {task} model -- its file input (--image/--audio) is")
@@ -312,6 +339,10 @@ def _cmd_chat(prefix: str, model: str, extra: list[str]) -> int:
         _err(f'  one-shot:  cm decide {model} "state" --choice ID=a,b,c')
         _err(f"  endpoint:  cm serve  {model}          (POST /v1/systemone)")
         return 2
+    if task == dispatch.TEXT_TO_IMAGE:
+        _err(f"cm: '{model}' is a text-to-image model -- there's no chat mode.")
+        _err(f'  one-shot:  cm run {model} "a red fox in snow" [-o fox.png]')
+        return 2
     if task != "text-generation":
         _err(f"cm: '{model}' is a {task} model -- there's no chat mode. Use `run`.")
         return 2
@@ -349,6 +380,8 @@ def _cmd_serve(
             "  Serving is wired for text-generation (llama.cpp, MLX, vLLM; OpenAI-compatible)"
         )
         _err("  and decision (laya-engine, llamacpp-engine; /v1/systemone).")
+        if task == dispatch.TEXT_TO_IMAGE:
+            _err(f'  one-shot:  cm run {model} "a red fox in snow" [-o fox.png]')
         return 1
 
     weights = _ensure_present(ptr_path, prefix, model)
@@ -377,6 +410,8 @@ _USAGE = (
     "  cm fetch [model ...]      prefetch weights now (CI), no args = all installed\n"
     '  cm run   <model> "prompt" [--verbose] [-- native-engine-flags]\n'
     "           (--verbose: raw engine output instead of the adapter's one-line progress)\n"
+    '  cm run   <image-model> "prompt" [-o out.png] [-- --seed N --steps N --width W --height H]\n'
+    "           (text-to-image models write one PNG and print its path)\n"
     '  cm decide <model> "state"|@file|- [--choice ID=a,b,c] [--score ID=low,high]\n'
     '           [--noul ID="statement"] [--ask ID="instructions"] [--questions FILE] [--json]\n'
     "           (decision models; `cm run` on one takes the same arguments)\n"
@@ -467,9 +502,48 @@ def main(argv: list[str] | None = None) -> int:
     if "--verbose" in words:
         words = [word for word in words if word != "--verbose"]
         os.environ[dispatch.VERBOSE_ENV] = "1"
-    if verb == "decide" or _pointer_task(prefix, model) == decision.TASK:
+    task = _pointer_task(prefix, model)
+    if verb == "decide" or task == decision.TASK:
         return _cmd_decide(prefix, model, words, extra)
+    if task == dispatch.TEXT_TO_IMAGE:
+        try:
+            words, output = _take_output(words)
+        except ValueError as exc:
+            _err(f"cm run: {exc}")
+            return 2
+        return _cmd_run(prefix, model, " ".join(words), extra, output=output)
     return _cmd_run(prefix, model, " ".join(words), extra)
+
+
+def _take_output(words: list[str]) -> tuple[list[str], str | None]:
+    """Pull ``-o PATH`` / ``--output PATH`` / ``--output=PATH`` out of a text-to-image run's words.
+
+    Only consulted for text-to-image models, so a text prompt that happens to contain ``-o`` keeps
+    its words. Raises ``ValueError`` for a missing or repeated value."""
+    rest: list[str] = []
+    output: str | None = None
+    i = 0
+    while i < len(words):
+        word = words[i]
+        value = None
+        if word in ("-o", "--output"):
+            if i + 1 >= len(words) or not words[i + 1]:
+                raise ValueError(f"{word} needs a file path")
+            value = words[i + 1]
+            i += 2
+        elif word.startswith("--output="):
+            value = word.split("=", 1)[1]
+            if not value:
+                raise ValueError("--output needs a file path")
+            i += 1
+        else:
+            rest.append(word)
+            i += 1
+            continue
+        if output is not None:
+            raise ValueError("give -o/--output once")
+        output = value
+    return rest, output
 
 
 if __name__ == "__main__":
