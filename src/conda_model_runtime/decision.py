@@ -70,27 +70,19 @@ class DecisionLimits(NamedTuple):
     max_score_levels: int | None  # None: no cap beyond MIN_SCORE_LEVELS
 
 
-# llama-server (tools/server/server-decision.cpp, llama.cpp 0.6.0) takes 2-10 score levels and at
-# most 255 choice options; some model types allow fewer options, which the server reports as a 400.
-_ENGINE_LIMITS = {
-    "laya-engine": DecisionLimits(MAX_CHOICE_CRITERIA, None),
-    "llamacpp-engine": DecisionLimits(MAX_CHOICE_CRITERIA, 10),
-}
+def limits_for(mode: str) -> DecisionLimits:
+    return DecisionLimits(
+        MAX_CHOICE_CRITERIA, 10 if mode == "systemone-server" else None
+    )
 
 
-def limits_for(engine: str) -> DecisionLimits:
-    """The per-question caps of a decision engine (the contract's own caps for an unknown one)."""
-    return _ENGINE_LIMITS.get(engine, DecisionLimits(MAX_CHOICE_CRITERIA, None))
-
-
-def check_limits(request: dict, engine: str) -> None:
-    """Raise ``DecisionRequestError`` if a validated request exceeds ``engine``'s caps."""
-    limits = limits_for(engine)
+def check_limits(request: dict, mode: str) -> None:
+    limits = limits_for(mode)
     for qid, question in request["questions"].items():
         criteria = question.get("criteria")
         if question["type"] == "choice" and len(criteria) > limits.max_choice_options:
             raise DecisionRequestError(
-                f"question {qid!r}: {engine} takes at most {limits.max_choice_options} options "
+                f"question {qid!r}: {mode} takes at most {limits.max_choice_options} options "
                 f"per choice question, got {len(criteria)}"
             )
         if (
@@ -99,7 +91,7 @@ def check_limits(request: dict, engine: str) -> None:
             and len(criteria) > limits.max_score_levels
         ):
             raise DecisionRequestError(
-                f"question {qid!r}: {engine} takes at most {limits.max_score_levels} score "
+                f"question {qid!r}: {mode} takes at most {limits.max_score_levels} score "
                 f"levels, got {len(criteria)}"
             )
 

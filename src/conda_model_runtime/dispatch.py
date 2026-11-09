@@ -24,12 +24,22 @@ actually typed. Everything else about the hand-off is identical on both sides.
 
 from __future__ import annotations
 
+import functools
 import glob
 import json
 import os
+import re
 import subprocess
 import sys
 import time
+
+from .engine_descriptor import (
+    _serve_entry_for_descriptor,
+    check_serve_auth,
+    load_descriptor,
+)
+from .engine_descriptor import has_serve_path as has_serve_path
+from .engine_descriptor import serve_entry as serve_entry
 
 # Set by the front end before dispatching (see module docstring). Default keeps the plugin's text.
 MSG_PREFIX: str = "conda model"
@@ -50,12 +60,28 @@ def _executable(prefix: str, name: str) -> str | None:
         if os.name == "nt"
         else (("bin",), ("Library", "bin"), ("Scripts",))
     )
-    suffixes = (".exe", ".bat", ".cmd", "") if os.name == "nt" else ("", ".exe")
+    windows = os.name == "nt"
+    if windows and name.lower().endswith((".bat", ".cmd")):
+        _err(
+            f"{MSG_PREFIX}: refusing to execute Windows batch wrapper {name}; "
+            "install a native executable instead."
+        )
+        return None
+    suffixes = (".exe", ".bat", ".cmd", "") if windows else ("", ".exe")
+    wrapper = None
     for parts in directories:
         for suffix in suffixes:
             candidate = os.path.join(prefix, *parts, f"{name}{suffix}")
             if os.path.isfile(candidate):
+                if windows and candidate.lower().endswith((".bat", ".cmd")):
+                    wrapper = wrapper or candidate
+                    continue
                 return candidate
+    if wrapper:
+        _err(
+            f"{MSG_PREFIX}: refusing to execute Windows batch wrapper {wrapper}; "
+            "install a native executable instead."
+        )
     return None
 
 
@@ -123,7 +149,6 @@ def _run_llamacpp(
     validate_prompt(prompt, "llama.cpp")
     extra = extra or []
     llama_run = _executable(prefix, "llama-run")
-    llama_cli = _executable(prefix, "llama-cli")
 
     if llama_run:
         # llama-run: positional `<weights> <prompt>`, already prints only the generated text. It would
@@ -135,6 +160,7 @@ def _run_llamacpp(
             _err(f"{MSG_PREFIX}: failed to exec llama-run: {exc}")
             return 1
 
+    llama_cli = _executable(prefix, "llama-cli")
     if not llama_cli:
         _err(
             f"{MSG_PREFIX}: no llama.cpp runner found in {prefix} (looked for llama-run, llama-cli)"
@@ -179,7 +205,7 @@ def _chat_llamacpp(prefix: str, weights: str, extra: list[str] | None = None) ->
     ``extra`` = user's post-`--` native flags, appended verbatim."""
     extra = extra or []
     llama_run = _executable(prefix, "llama-run")
-    llama_cli = _executable(prefix, "llama-cli")
+    llama_cli = _executable(prefix, "llama-cli") if not llama_run else None
     base = [llama_run, weights] if llama_run else [llama_cli, "-m", weights]
     argv = [*base, *extra]
     if not argv[0]:
@@ -315,241 +341,6 @@ def verbose_enabled() -> bool:
     return os.environ.get(VERBOSE_ENV, "") not in ("", "0")
 
 
-def _run_airllm(
-    prefix: str, weights: str, prompt: str, extra: list[str] | None = None
-) -> int:
-    """ONE-SHOT delegate to AirLLM (layer-streaming inference; linux-64 and osx-arm64).
-
-    `weights` is the verified model DIR (safetensors checkpoint + tokenizer/config). AirLLM has no
-    CLI of its own: `airllm-engine` depends on the `conda-model-airllm` adapter,
-    whose module entry point prepares the shared layer split (lock,
-    `.complete` marker, disk preflight, hardlink refcount), loads, and generates in one process.
-    The target environment's Python runs that module, keeping AirLLM code out of this runtime and the Conda host.
-    Run only: no chat REPL or server, because per-token latency is roughly model bytes / disk
-    bandwidth.
-
-    Raises ``InvalidPromptError`` if the prompt holds a NUL byte.
-    """
-    validate_prompt(prompt, "the AirLLM adapter")
-    adapter = _python_executable(prefix)
-    if not adapter:
-        _err(f"{MSG_PREFIX}: Python not found in {prefix}")
-        _err(
-            "  the engine (airllm-engine -> conda-model-airllm) is not installed in this environment."
-        )
-        return 1
-    if extra:
-        # The adapter takes no engine flags: nowhere to forward native flags.
-        _err(
-            f"{MSG_PREFIX}: extra args after -- are ignored for AirLLM one-shot (no CLI)."
-        )
-    env = dict(os.environ)
-    env[MSG_PREFIX_ENV] = MSG_PREFIX
-    argv = [adapter, "-I", "-m", "conda_model_airllm", "run", prefix, weights, prompt]
-    try:
-        status = subprocess.run(argv, stdin=subprocess.DEVNULL, env=env).returncode
-        if status:
-            _err(
-                f"{MSG_PREFIX}: AirLLM adapter failed. Ensure airllm-engine and conda-model-airllm are installed in {prefix}."
-            )
-        return status
-    except OSError as exc:
-        _err(f"{MSG_PREFIX}: failed to exec AirLLM module: {exc}")
-        return 1
-
-
-def _run_diffusers(
-    prefix: str,
-    weights: str,
-    prompt: str,
-    output: str | None = None,
-    extra: list[str] | None = None,
-) -> int:
-    """TEXT-TO-IMAGE: hand one prompt to the diffusers adapter, which writes one PNG.
-
-    `weights` is the verified flat model DIR; the adapter arranges it into the diffusers pipeline
-    tree from the pointer's `layout`, loads it hard-offline and writes the image. `output` is the
-    PNG path the user asked for (``-o``), passed as an absolute path; without it the adapter names
-    the file itself in the current directory (``<model>-<UTC time>-<seed>.png``), because only it
-    knows the seed. The adapter prints only the written path on stdout.
-
-    Everything after ``--`` goes to the adapter unchanged (``--seed``, ``--steps``, ``--width``,
-    ``--height``, ``--guidance``, ``--negative-prompt``, ``--no-offload``); it rejects anything else.
-
-    Raises ``InvalidPromptError`` if the prompt holds a NUL byte.
-    """
-    validate_prompt(prompt, "the diffusers adapter")
-    adapter = _python_executable(prefix)
-    if not adapter:
-        _err(f"{MSG_PREFIX}: Python not found in {prefix}")
-        _err(
-            "  the engine (diffusers-engine -> conda-model-diffusers) is not installed in this environment."
-        )
-        return 1
-    env = dict(os.environ)
-    env[MSG_PREFIX_ENV] = MSG_PREFIX
-    argv = [adapter, "-I", "-m", "conda_model_diffusers", "generate"]
-    argv += [prefix, weights, prompt]
-    if output:
-        argv += ["--output", os.path.abspath(output)]
-    argv += list(extra or [])
-    try:
-        status = subprocess.run(argv, stdin=subprocess.DEVNULL, env=env).returncode
-    except OSError as exc:
-        _err(f"{MSG_PREFIX}: failed to exec the diffusers module: {exc}")
-        return 1
-    if status:
-        _err(
-            f"{MSG_PREFIX}: diffusers adapter failed. Ensure diffusers-engine and conda-model-diffusers are installed in {prefix}."
-        )
-    return status
-
-
-def _laya_adapter(prefix: str) -> str:
-    """The target environment's Python, which runs the Laya adapter module.
-
-    Raises ``DecisionEngineError`` if the environment has none (the engine is not installed). Both
-    front ends catch it for ``decide``/``run`` and for ``serve``."""
-    from .exceptions import DecisionEngineError
-
-    adapter = _python_executable(prefix)
-    if not adapter:
-        raise DecisionEngineError(
-            f"Python not found in {prefix}: the engine (laya-engine -> conda-model-laya) "
-            "is not installed in this environment"
-        )
-    return adapter
-
-
-def _adapter_failure(status: int, prefix: str) -> str:
-    """Why the Laya adapter failed, from its exit status. Its own message is already on stderr."""
-    if status < 0:
-        return f"conda-model-laya was stopped by signal {-status}"
-    return (
-        f"conda-model-laya failed (exit status {status}). "
-        f"Ensure laya-engine and conda-model-laya are installed in {prefix}."
-    )
-
-
-def _run_laya(
-    prefix: str,
-    weights: str,
-    request: dict,
-    extra: list[str] | None = None,
-    *,
-    as_json: bool = False,
-    model: str | None = None,
-) -> int:
-    """DECISION: hand one systemone request to the Laya adapter and print its answers.
-
-    `request` is an already-validated ``{"state", "questions"}`` dict (see ``decision``). It goes to
-    `python -I -m conda_model_laya decide <prefix> <weights>` as JSON on stdin; the adapter writes the response
-    as JSON on stdout and its ``✓`` status line on stderr. Reading the request from stdin keeps the
-    question flags parsed in one place (this side), and keeps a long state off the argv. ``model``
-    is accepted for the shared handler signature; the adapter reads the name from the pointer.
-
-    The response is checked against the request before anything is printed, then shown as a table,
-    or as the raw JSON with ``as_json``.
-
-    Raises ``DecisionEngineError`` (no Python in the environment, the adapter could not start, or
-    it exited non-zero) and ``DecisionResponseError`` (invalid JSON, or an answer that does not fit
-    the request), like ``_run_llamacpp_decision``. The adapter exits 1 for every failure it
-    reports itself (a pointer or layout problem, a request it rejects) after printing its own
-    message, 1 for an uncaught traceback, and 2 for an argv it does not understand (a runtime and
-    adapter that do not match). The request was validated here before the hand-off, so no status
-    means a request error: every non-zero status is an engine error.
-    """
-    from . import decision
-    from .exceptions import DecisionEngineError, DecisionResponseError
-
-    adapter = _laya_adapter(prefix)
-    if extra:
-        _err(f"{MSG_PREFIX}: extra args after -- are ignored for Laya (no engine CLI).")
-    env = dict(os.environ)
-    env[MSG_PREFIX_ENV] = MSG_PREFIX
-    argv = [adapter, "-I", "-m", "conda_model_laya", "decide", prefix, weights]
-    try:
-        proc = subprocess.run(
-            argv,
-            input=json.dumps(request),
-            stdout=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            env=env,
-        )
-    except OSError as exc:
-        raise DecisionEngineError(f"could not start conda-model-laya: {exc}") from exc
-    if proc.returncode != 0:
-        raise DecisionEngineError(_adapter_failure(proc.returncode, prefix))
-    try:
-        raw = json.loads(proc.stdout)
-    except json.JSONDecodeError as exc:
-        raise DecisionResponseError(
-            f"conda-model-laya returned invalid JSON ({exc.msg})"
-        ) from exc
-    try:
-        response = decision.validate_response(request, raw)
-    except DecisionResponseError as exc:
-        # The front ends already say "the engine returned an unusable answer"; name the engine.
-        raise DecisionResponseError(f"conda-model-laya: {exc}") from exc
-    _print_decision(response, request, as_json)
-    return 0
-
-
-def _serve_laya(
-    prefix: str,
-    weights: str,
-    host: str,
-    port: str,
-    api_key: str | None,
-    extra: list[str] | None = None,
-) -> int:
-    """Serve the ``/v1/systemone`` endpoint through the Laya adapter (laya's own app).
-
-    The API key travels in the child's environment (``LAYA_API_KEY``, which laya's server reads),
-    never on its argv, where any local user could read it from the process list.
-
-    Raises ``DecisionEngineError`` if the environment has no Python (see ``_laya_adapter``); both
-    serve front ends catch it, as they do for ``_serve_llamacpp_decision``.
-    """
-    adapter = _laya_adapter(prefix)
-    if extra:
-        _err(f"{MSG_PREFIX}: extra args after -- are ignored for Laya (no engine CLI).")
-    env = dict(os.environ)
-    env[MSG_PREFIX_ENV] = MSG_PREFIX
-    if api_key:
-        env["LAYA_API_KEY"] = api_key
-    argv = [
-        adapter,
-        "-I",
-        "-m",
-        "conda_model_laya",
-        "serve",
-        prefix,
-        weights,
-        "--host",
-        host,
-        "--port",
-        port,
-    ]
-    _err(
-        f"{MSG_PREFIX}: serving on http://{host}:{port}/v1/systemone "
-        "(systemone; Ctrl-C to stop)"
-    )
-    try:
-        status = subprocess.run(argv, env=env).returncode
-        if status:
-            _err(
-                f"{MSG_PREFIX}: Laya adapter failed. Ensure laya-engine and conda-model-laya are installed in {prefix}."
-            )
-        return status
-    except KeyboardInterrupt:
-        return 0
-    except OSError as exc:
-        _err(f"{MSG_PREFIX}: failed to exec conda-model-laya: {exc}")
-        return 1
-
-
 def _print_decision(response: dict, request: dict, as_json: bool) -> None:
     from . import decision
 
@@ -595,7 +386,7 @@ def _run_llamacpp_decision(
             f"llama-server not found in {prefix}: the engine (llamacpp-engine -> llama.cpp) "
             "is not installed in this environment"
         )
-    decision.check_limits(request, "llamacpp-engine")
+    decision.check_limits(request, "systemone-server")
     body = decision.systemone_body(request)
     verbose = verbose_enabled()
     name = model or os.path.splitext(os.path.basename(weights))[0]
@@ -623,35 +414,6 @@ def _answered(count: int, seconds: float) -> str:
 
     noun = "question" if count == 1 else "questions"
     return f"{count} {noun} answered in {fmt_elapsed(seconds)}"
-
-
-def _serve_llamacpp_decision(
-    prefix: str,
-    weights: str,
-    host: str,
-    port: str,
-    api_key: str | None,
-    extra: list[str] | None = None,
-) -> int:
-    """Serve a GGUF decision model on llama-server's own ``/v1/systemone`` endpoint.
-
-    Same hand-off as ``_serve_llamacpp`` plus the model-dependent flags from the GGUF header
-    (``llama_server.decision_server_args``). Raises ``DecisionEngineError`` if the weights are not a
-    decision model."""
-    from . import llama_server
-
-    if not _executable(prefix, "llama-server"):
-        return _serve_llamacpp(prefix, weights, host, port, api_key, extra)
-    return _serve_llamacpp(
-        prefix,
-        weights,
-        host,
-        port,
-        api_key,
-        [*llama_server.decision_server_args(weights), *(extra or [])],
-        endpoint=llama_server.ENDPOINT,
-        protocol="systemone",
-    )
 
 
 def _run_whispercpp(
@@ -760,209 +522,247 @@ def _run_llamacpp_mtmd(
         return 1
 
 
-def _serve_llamacpp(
+def serve_model(
     prefix: str,
-    weights: str,
-    host: str,
-    port: str,
-    api_key: str | None,
-    extra: list[str] | None = None,
-    *,
-    endpoint: str = "/v1",
-    protocol: str = "OpenAI-compatible",
-) -> int:
-    """Hand off to llama.cpp's own server (`llama-server`). No reimplemented server.
-
-    Text generation serves the OpenAI-compatible `/v1`; a decision model serves `/v1/systemone`
-    through `_serve_llamacpp_decision`, which passes its own `endpoint` and `protocol`."""
-    llama_server = _executable(prefix, "llama-server")
-    if not llama_server:
-        _err(f"{MSG_PREFIX}: llama-server not found in {prefix}")
-        _err(
-            "  the engine (llamacpp-engine -> llama.cpp) is not installed in this environment."
-        )
-        return 1
-    argv = [llama_server, "-m", weights, "--host", host, "--port", port]
-    if api_key:
-        argv += ["--api-key", api_key]
-    argv += extra or []  # verbatim native flags after `--` (e.g. -c 8192, --parallel 4)
-    _err(
-        f"{MSG_PREFIX}: serving on http://{host}:{port}{endpoint} ({protocol}; Ctrl-C to stop)"
-    )
-    try:
-        return subprocess.run(argv).returncode
-    except KeyboardInterrupt:
-        return 0
-    except OSError as exc:
-        _err(f"{MSG_PREFIX}: failed to exec llama-server: {exc}")
-        return 1
-
-
-def _serve_mlx(
-    prefix: str,
-    weights: str,
+    pointer: dict,
     host: str,
     port: str,
     api_key: str | None,
     extra: list[str] | None = None,
 ) -> int:
-    """Hand off to Apple MLX's own OpenAI-compatible server (`mlx_lm.server`, osx-arm64)."""
-    mlx_server = _executable(prefix, "mlx_lm.server")
-    if not mlx_server:
-        _err(f"{MSG_PREFIX}: mlx_lm.server not found in {prefix}")
-        _err(
-            "  the engine (mlx-engine -> mlx-lm) is not installed in this environment (Apple Silicon only)."
+    from .ensure import resolved_weights_path
+    from .exceptions import (
+        DecisionEngineArgsError,
+        DecisionEngineError,
+        EngineDescriptorError,
+    )
+
+    engine = pointer.get("engine", "")
+    installed_path = os.path.join(
+        prefix, "share", "conda-model", pointer["model_id"], "conda-model.json"
+    )
+    pointer_path = pointer.get("_pointer_path") or installed_path
+    try:
+        descriptor = load_descriptor(prefix, engine)
+    except EngineDescriptorError as exc:
+        raise EngineDescriptorError(
+            str(exc), engine=engine, pointer_path=pointer_path
+        ) from exc
+    task = pointer.get("task", "text-generation")
+    entry = _serve_entry_for_descriptor(
+        prefix, dict(pointer, _pointer_path=pointer_path), descriptor
+    )
+    if entry is None:
+        raise EngineDescriptorError(
+            f"the {engine} engine has no serve path for {task}",
+            engine=engine,
+            pointer_path=pointer_path,
         )
-        return 1
-    if api_key:
-        # mlx_lm.server has no auth flag; refuse rather than silently serve an unauthenticated endpoint.
-        _err(
-            f"{MSG_PREFIX}: --api-key is not supported by the MLX server (mlx_lm.server has no auth flag)."
+    mode = descriptor.get("run", {}).get(task)
+    binary_name = entry["binary"]
+    binary = (
+        _python_executable(prefix)
+        if binary_name == "${PYTHON}"
+        else _executable(prefix, binary_name)
+    )
+    if binary is None:
+        name = "Python" if binary_name == "${PYTHON}" else binary_name
+        raise EngineDescriptorError(
+            f"{name} not found in {prefix}: the engine ({engine} -> {descriptor['runtime']}) "
+            "is not installed in this environment",
+            engine=engine,
+            pointer_path=pointer_path,
         )
-        return 1
-    argv = [mlx_server, "--model", weights, "--host", host, "--port", port]
-    argv += extra or []  # verbatim native flags after `--`
+    auth = entry.get("auth")
+    check_serve_auth(pointer, entry, api_key)
+    weights = resolved_weights_path(pointer, os.path.dirname(installed_path))
+    engine_args = list(pointer.get("engine_args", []))
+    user_args = list(extra or []) if entry.get("extra_args", True) else []
+    if extra and not entry.get("extra_args", True):
+        _err(
+            f"{MSG_PREFIX}: extra args after -- are ignored for {descriptor['runtime']} (the engine descriptor disables them)."
+        )
+    if mode == "systemone-server":
+        from .llama_server import check_decision_engine_args
+
+        try:
+            check_decision_engine_args(weights, engine_args)
+        except DecisionEngineArgsError as exc:
+            raise DecisionEngineArgsError(
+                f"{pointer_path}: {exc}",
+                pointer_path=pointer_path,
+                field=exc.field,
+            ) from exc
+        except DecisionEngineError as exc:
+            raise DecisionEngineError(
+                f"{pointer_path}: {exc}", context={"pointer_path": pointer_path}
+            ) from exc
+    python = binary if binary_name == "${PYTHON}" else None
+    if any("${PYTHON}" in arg for arg in entry["args"]):
+        python = python or _python_executable(prefix)
+        if python is None:
+            raise EngineDescriptorError(
+                f"Python not found in {prefix}: the engine ({engine} -> {descriptor['runtime']}) "
+                "is not installed in this environment",
+                engine=engine,
+                pointer_path=pointer_path,
+            )
+    substitutions = {
+        "PYTHON": python or "",
+        "PREFIX": prefix,
+        "WEIGHTS": weights,
+        "HOST": host,
+        "PORT": str(port),
+    }
+    argv = [
+        binary,
+        *(
+            re.sub(r"\$\{([^}]*)\}", lambda match: substitutions[match[1]], arg)
+            for arg in entry["args"]
+        ),
+    ]
+    env = dict(os.environ)
+    env[MSG_PREFIX_ENV] = MSG_PREFIX
+    if api_key is not None and auth:
+        if "flag" in auth:
+            argv += [auth["flag"], api_key]
+        else:
+            env[auth["env"]] = api_key
+    argv += [*engine_args, *user_args]
     _err(
-        f"{MSG_PREFIX}: serving on http://{host}:{port}/v1 (OpenAI-compatible; Ctrl-C to stop)"
+        f"{MSG_PREFIX}: serving on http://{host}:{port}{entry['endpoint']} "
+        f"({entry['protocol']}; Ctrl-C to stop)"
     )
     try:
-        return subprocess.run(argv).returncode
+        return subprocess.run(argv, env=env).returncode
     except KeyboardInterrupt:
         return 0
     except OSError as exc:
-        _err(f"{MSG_PREFIX}: failed to exec mlx_lm.server: {exc}")
-        return 1
+        name = descriptor["runtime"] if binary_name == "${PYTHON}" else binary_name
+        raise EngineDescriptorError(
+            f"failed to exec {name}: could not start {descriptor['runtime']} in {prefix}. "
+            f"Check executable permissions or reinstall {engine}.",
+            engine=engine,
+            pointer_path=pointer_path,
+        ) from exc
 
 
-def _serve_vllm(
-    prefix: str,
-    weights: str,
-    host: str,
-    port: str,
-    api_key: str | None,
-    extra: list[str] | None = None,
-) -> int:
-    """Hand off to vLLM's own OpenAI-compatible server (`vllm serve`, CUDA box only). No reimplemented
-    server. `weights` is the model DIR. `vllm serve <model> --host --port [--api-key]` is vLLM's
-    canonical serving entry point; --api-key is natively supported (unlike the MLX server)."""
-    vllm = _executable(prefix, "vllm")
-    if not vllm:
-        _err(f"{MSG_PREFIX}: vllm not found in {prefix}")
-        _err("  the engine (vllm-engine -> vllm) is not installed in this environment")
-        _err(
-            "  (vLLM's GPU build is available on linux-64 with CUDA; refused on other platforms)."
-        )
-        return 1
-    argv = [vllm, "serve", weights, "--host", host, "--port", port]
-    if api_key:
-        argv += ["--api-key", api_key]
-    argv += (
-        extra or []
-    )  # verbatim native flags after `--` (e.g. --max-model-len, --tensor-parallel-size)
-    _err(
-        f"{MSG_PREFIX}: serving on http://{host}:{port}/v1 (OpenAI-compatible; Ctrl-C to stop)"
-    )
-    try:
-        return subprocess.run(argv).returncode
-    except KeyboardInterrupt:
-        return 0
-    except OSError as exc:
-        _err(f"{MSG_PREFIX}: failed to exec vllm serve: {exc}")
-        return 1
-
-
-# Engine -> run handler for TEXT GENERATION. onnx is intentionally absent (solve/gate-only in this
-# POC -- no bundled ONNX generate CLI); adding one is a localized change: a new handler + one line.
-# For text-gen the pointer's `engine` field drives dispatch (four engines, one task); non-text tasks
-# dispatch on `task` below. vLLM's run path is one-shot only and CUDA-box only (its GPU runtime is
-# linux-64 + CUDA), so it hands off to a tiny inline `from vllm import LLM` driver via the env python.
-# AirLLM hands off to its adapter module, and is run-only BY DESIGN: it
-# streams every layer from disk per token, so it has no entry in the chat or serve tables below.
-_ENGINE_RUNNERS = {
-    "llamacpp-engine": _run_llamacpp,
-    "mlx-engine": _run_mlx,
-    "vllm-engine": _run_vllm,
-    "airllm-engine": _run_airllm,
-}
-
-# (Task, engine) -> run handler for NON-TEXT modalities. The explicit pair selects the I/O shape:
-# speech-to-text takes an audio file (whisper.cpp); image-text-to-text takes an image + prompt on the
-# SAME llama.cpp engine (its `llama-mtmd-cli` binary). text-to-speech (llama-tts, file-out) is the
-# next slot -- a handler + one line here -- once a TTS model is pinned in the roster. This is what
-# makes the run verb modality-general without inferring or replacing the declared engine.
-#
-# decision takes a systemone request dict rather than a prompt; its front ends build that request
-# through `decision` and call the handler as `(prefix, weights, request, extra, as_json=...,
-# model=<model_id>)`. Two engines answer it: the interim Laya adapter, and llama.cpp's llama-server
-# (GGUF decision models, llama.cpp 0.6.0+). Both handlers raise the typed Decision* errors; front
-# ends catch them.
-#
-# text-to-image is file-out: its front ends call the handler as `(prefix, weights, prompt, output,
-# extra)`, where `output` is the optional PNG path (`-o`). diffusers-engine runs the stock diffusers
-# library through the conda-model-diffusers adapter.
-_TASK_RUNNERS = {
-    ("speech-to-text", "whispercpp-engine"): _run_whispercpp,
-    ("image-text-to-text", "llamacpp-engine"): _run_llamacpp_mtmd,
-    ("decision", "laya-engine"): _run_laya,
-    ("decision", "llamacpp-engine"): _run_llamacpp_decision,
-    ("text-to-image", "diffusers-engine"): _run_diffusers,
-}
-
-# The task whose run verb writes an image file instead of printing text (``-o/--output``).
 TEXT_TO_IMAGE = "text-to-image"
 
-# Engine -> INTERACTIVE chat handler (`conda model chat`). Only the text engines with a native REPL
-# appear: llama.cpp (llama-run/llama-cli) and MLX (mlx_lm.chat). vLLM has no REPL (its interactive
-# story is the OpenAI-compatible `serve` endpoint), and the non-text tasks (ASR, vision) are one-shot
-# file transforms -- both get an honest redirect from `_cmd_chat` rather than a table entry.
-_ENGINE_CHAT = {
-    "llamacpp-engine": _chat_llamacpp,
-    "mlx-engine": _chat_mlx,
+_RUN_MODES = {
+    "llama-cli": _run_llamacpp,
+    "mlx-generate": _run_mlx,
+    "vllm-generate": _run_vllm,
+    "whisper-cli": _run_whispercpp,
+    "llama-mtmd": _run_llamacpp_mtmd,
+    "systemone-server": _run_llamacpp_decision,
 }
 
-# Engine -> serve handler (OpenAI-compatible HTTP endpoint). TEXT GENERATION ONLY, on purpose: an
-# OpenAI-compatible chat endpoint is a text-gen contract, and the non-text runners (whisper.cpp ASR,
-# llama.cpp vision) are one-shot file transforms with no standard streaming-server analogue here. So
-# serve stays keyed on `engine` (llama.cpp, MLX, vLLM) and the non-text tasks are DELIBERATELY absent
-# -- `conda model serve <whisper|vision model>` hits the honest "no serve path in this POC" message,
-# like onnx, rather than a crash. (whisper.cpp does ship whisper-server; wiring an ASR HTTP endpoint
-# is a future slot, not a gap.)
-_ENGINE_SERVERS = {
-    "llamacpp-engine": _serve_llamacpp,
-    "mlx-engine": _serve_mlx,
-    "vllm-engine": _serve_vllm,
-}
-
-# (Task, engine) -> serve handler for NON-TEXT tasks whose engine ships a server with its own
-# protocol. A decision model serves the `/v1/systemone` contract (not OpenAI chat), through
-# laya's own FastAPI app run by the adapter, or llama-server's own endpoint for a GGUF decision
-# model. Keyed like `_TASK_RUNNERS`: the declared pair, never an inferred or substituted engine.
-_TASK_SERVERS = {
-    ("decision", "laya-engine"): _serve_laya,
-    ("decision", "llamacpp-engine"): _serve_llamacpp_decision,
-}
+_CHAT_MODES = {"llama-cli": _chat_llamacpp, "mlx-chat": _chat_mlx}
 
 
-def _run_handler_for(ptr: dict):
-    """Resolve the pointer to a run handler, or None if this model is solve/gate-only here.
+def _run_python_adapter(
+    module: str, task: str, prefix: str, weights: str, value, *args, **kwargs
+) -> int:
+    from . import decision
+    from .exceptions import DecisionEngineError, DecisionResponseError
 
-    Text generation has four engines (llama.cpp, MLX, vLLM, AirLLM) for one task, so it dispatches on
-    `engine`. Every other modality requires an explicit supported task and engine pair. Keeping both
-    tables behind one resolver means `_weights_status` and `_cmd_run` agree on what is runnable."""
+    if task != "decision":
+        validate_prompt(value, f"the {module} adapter")
+    python = _python_executable(prefix)
+    if not python:
+        if task == "decision":
+            raise DecisionEngineError(f"Python not found in {prefix}")
+        _err(f"{MSG_PREFIX}: Python not found in {prefix}")
+        return 1
+    env = dict(os.environ)
+    env[MSG_PREFIX_ENV] = MSG_PREFIX
+    verb = {"decision": "decide", "text-to-image": "generate"}.get(task, "run")
+    argv = [python, "-I", "-m", module, verb, prefix, weights]
+    if task == "decision":
+        extra = args[0] if args else None
+        if extra:
+            _err(
+                f"{MSG_PREFIX}: extra args after -- are ignored for {module} (no engine CLI)."
+            )
+        try:
+            proc = subprocess.run(
+                argv,
+                input=json.dumps(value),
+                stdout=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                env=env,
+            )
+        except OSError as exc:
+            raise DecisionEngineError(f"could not start {module}") from exc
+        except UnicodeDecodeError as exc:
+            raise DecisionResponseError(f"{module} returned invalid UTF-8") from exc
+        if proc.returncode:
+            raise DecisionEngineError(
+                f"{module} failed (exit status {proc.returncode})"
+            )
+        try:
+            raw = json.loads(proc.stdout)
+        except json.JSONDecodeError as exc:
+            raise DecisionResponseError(
+                f"{module} returned invalid JSON ({exc.msg})"
+            ) from exc
+        try:
+            response = decision.validate_response(value, raw)
+        except DecisionResponseError as exc:
+            raise DecisionResponseError(f"{module}: {exc}") from exc
+        _print_decision(response, value, kwargs.get("as_json", False))
+        return 0
+    argv.append(value)
+    if task == "text-to-image":
+        output = args[0] if args else None
+        extra = args[1] if len(args) > 1 else None
+        if output:
+            argv += ["--output", os.path.abspath(output)]
+        argv += list(extra or [])
+    elif args and args[0]:
+        _err(
+            f"{MSG_PREFIX}: extra args after -- are ignored for {module} (no engine CLI)."
+        )
+    try:
+        status = subprocess.run(argv, stdin=subprocess.DEVNULL, env=env).returncode
+    except OSError:
+        _err(f"{MSG_PREFIX}: failed to exec {module} in {prefix}")
+        return 1
+    if status:
+        _err(f"{MSG_PREFIX}: {module} adapter failed (exit status {status}).")
+    return status
+
+
+def _run_handler_for(ptr: dict, prefix: str):
+    descriptor = load_descriptor(prefix, ptr.get("engine", ""))
     task = ptr.get("task", "text-generation")
-    engine = ptr.get("engine", "")
-    if task == "text-generation":
-        return _ENGINE_RUNNERS.get(engine)
-    return _TASK_RUNNERS.get((task, engine))
+    if "run" not in descriptor:
+        from .exceptions import EngineDescriptorError
+
+        engine = ptr.get("engine", "")
+        raise EngineDescriptorError(
+            f"the {engine} engine descriptor lacks run metadata. Upgrade {engine} in {prefix}.",
+            engine=engine,
+            pointer_path=ptr.get("_pointer_path"),
+        )
+    mode = descriptor["run"].get(task)
+    if mode == "python":
+        return functools.partial(_run_python_adapter, descriptor["module"], task)
+    return _RUN_MODES.get(mode)
 
 
-def _serve_handler_for(ptr: dict):
-    """Resolve a server without inferring or changing the engine.
+def _chat_handler_for(ptr: dict, prefix: str):
+    descriptor = load_descriptor(prefix, ptr.get("engine", ""))
+    if "chat" not in descriptor and "run" not in descriptor:
+        from .exceptions import EngineDescriptorError
 
-    Text generation resolves through `_ENGINE_SERVERS` (OpenAI-compatible); every other task needs
-    an explicit `_TASK_SERVERS[(task, engine)]` entry, or has no serve path."""
-    task = ptr.get("task", "text-generation")
-    engine = ptr.get("engine", "")
-    if task == "text-generation":
-        return _ENGINE_SERVERS.get(engine)
-    return _TASK_SERVERS.get((task, engine))
+        engine = ptr.get("engine", "")
+        raise EngineDescriptorError(
+            f"the {engine} engine descriptor lacks chat metadata. Upgrade {engine} in {prefix}.",
+            engine=engine,
+            pointer_path=ptr.get("_pointer_path"),
+        )
+    mode = descriptor.get("chat", {}).get(ptr.get("task", "text-generation"))
+    return _CHAT_MODES.get(mode)

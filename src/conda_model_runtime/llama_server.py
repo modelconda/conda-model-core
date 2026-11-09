@@ -7,17 +7,10 @@ runs the same server in the foreground. Nothing here reimplements inference. Fai
 same typed ``Decision*Error``s as the Laya adapter path; the status line is drawn by the caller
 (``dispatch._run_llamacpp_decision``).
 
-Two server settings depend on the model, and both are read from the GGUF header rather than the
-pointer, so a new GGUF decision model needs no runtime change:
-
-- ``<arch>.decision.type``: its absence means the file is not a decision model (llama-server would
-  answer 501), which is reported before anything starts.
-- For the ``laya`` type (Laya, Julia-1), llama-server evaluates the whole prompt in one micro-batch,
-  so ``--batch-size``/``--ubatch-size`` are raised to the context size. Decoder types (``kev``,
-  ``lev``) keep the defaults: a context-sized micro-batch would need a compute buffer of tens of GB.
-
-The context is capped at ``MAX_CONTEXT`` tokens: kev/lev declare 262144, and a full-size KV cache
-would cost gigabytes for a single request. User flags after ``--`` come last and win.
+Model launch flags come from the pointer's ``engine_args``. The GGUF header is read only to guard
+against non-decision weights, a context above the trained limit, or an incomplete whole-prompt
+batch for Laya/Clef. ``recommended_decision_args`` supplies authoring defaults, never launch flags.
+User flags after ``--`` come last and win.
 
 conda-FREE and stdlib-only, like the rest of the runtime.
 """
@@ -35,7 +28,12 @@ import urllib.error
 import urllib.request
 from typing import IO, BinaryIO, NamedTuple
 
-from .exceptions import DecisionEngineError, DecisionRequestError, DecisionResponseError
+from .exceptions import (
+    DecisionEngineArgsError,
+    DecisionEngineError,
+    DecisionRequestError,
+    DecisionResponseError,
+)
 
 ENDPOINT = "/v1/systemone"
 # A GGUF decision model loads in seconds; a 4B model on a slow CPU disk can take minutes.
@@ -46,6 +44,21 @@ MAX_CONTEXT = 8192
 # Decision types whose whole prompt must fit in one micro-batch (server-decision.cpp, README).
 WHOLE_PROMPT_TYPES = frozenset({"laya", "clef"})
 _STDERR_TAIL_LINES = 20
+
+_DECISION_ARG_ALIASES = {
+    "-c": "--ctx-size",
+    "-b": "--batch-size",
+    "-ub": "--ubatch-size",
+    "-t": "--threads",
+    "-tb": "--threads-batch",
+    "-ngl": "--gpu-layers",
+    "--n-gpu-layers": "--gpu-layers",
+}
+_DECISION_GUARDED_OPTIONS = frozenset({"--ctx-size", "--batch-size", "--ubatch-size"})
+_DECISION_VALUE_OPTIONS = _DECISION_GUARDED_OPTIONS | frozenset(
+    {"--threads", "--threads-batch", "--gpu-layers"}
+)
+_DECISION_SWITCH_OPTIONS = frozenset({"--offline"})
 
 # GGUF value types -> struct format (gguf.md); 8 is a string and 9 an array.
 _GGUF_SCALARS = {
@@ -114,56 +127,50 @@ def _read_value(fh: BinaryIO, value_type: int):
     return _read(fh, _GGUF_SCALARS[value_type])
 
 
-def read_decision_info(path: str) -> DecisionModelInfo:
-    """Read the architecture, decision type and training context from a GGUF file's header.
-
-    Stops at the first tokenizer key: the decision keys precede the vocabulary arrays, so a header
-    read never walks a 250k-entry token list. Raises ``DecisionEngineError`` for an unreadable or
-    malformed file.
-    """
+def read_decision_header(fh: BinaryIO) -> DecisionModelInfo:
     try:
-        with open(path, "rb") as fh:
-            if fh.read(4) != b"GGUF":
-                raise DecisionEngineError(f"{path} is not a GGUF file")
-            _read(fh, "<I")  # version
-            _read(fh, "<Q")  # tensor count
-            kv_count = _read(fh, "<Q")
-            values: dict[str, object] = {}
-            architecture = ""
-            for _ in range(kv_count):
-                key = _read_string(fh)
-                if key.startswith("tokenizer."):
-                    break
-                value = _read_value(fh, _read(fh, "<I"))
-                if key == "general.architecture" and isinstance(value, str):
-                    architecture = value
-                values[key] = value
-    except OSError as exc:
-        raise DecisionEngineError(
-            f"could not read the model file {path}: {exc}"
-        ) from exc
+        if fh.read(4) != b"GGUF":
+            raise DecisionEngineError("not a GGUF file")
+        version = _read(fh, "<I")
+        if version not in (2, 3):
+            raise _GgufFormatError("unsupported GGUF version")
+        _read(fh, "<Q")
+        kv_count = _read(fh, "<Q")
+        values: dict[str, object] = {}
+        architecture = ""
+        for _ in range(kv_count):
+            key = _read_string(fh)
+            if key.startswith("tokenizer."):
+                break
+            value = _read_value(fh, _read(fh, "<I"))
+            if key == "general.architecture" and isinstance(value, str):
+                architecture = value
+            values[key] = value
     except _GgufFormatError as exc:
-        raise DecisionEngineError(f"{path} is not a valid GGUF file ({exc})") from exc
+        raise DecisionEngineError(f"not a valid GGUF file ({exc})") from exc
     decision_type = values.get(f"{architecture}.decision.type")
     context_length = values.get(f"{architecture}.context_length")
     return DecisionModelInfo(
         architecture,
-        decision_type if isinstance(decision_type, str) else None,
-        context_length
-        if isinstance(context_length, int) and context_length > 0
-        else None,
+        decision_type if isinstance(decision_type, str) and decision_type else None,
+        context_length if type(context_length) is int and context_length > 0 else None,
     )
 
 
-def decision_server_args(weights: str) -> list[str]:
-    """The model-dependent llama-server flags for a GGUF decision model.
+def read_decision_info(path: str) -> DecisionModelInfo:
+    try:
+        with open(path, "rb") as fh:
+            return read_decision_header(fh)
+    except OSError as exc:
+        raise DecisionEngineError(f"could not read the model file {path}") from exc
+    except DecisionEngineError as exc:
+        raise DecisionEngineError(f"{path} is {exc}") from exc
 
-    Raises ``DecisionEngineError`` if the file is not a decision model.
-    """
-    info = read_decision_info(weights)
+
+def recommended_decision_args(info: DecisionModelInfo) -> list[str]:
     if info.decision_type is None:
         raise DecisionEngineError(
-            f"{os.path.basename(weights)} is not a decision model: its GGUF header declares no "
+            "not a decision model: its GGUF header declares no "
             f"'{info.architecture or '<architecture>'}.decision.type'"
         )
     context = min(info.context_length or MAX_CONTEXT, MAX_CONTEXT)
@@ -171,6 +178,120 @@ def decision_server_args(weights: str) -> list[str]:
     if info.decision_type in WHOLE_PROMPT_TYPES:
         args += ["--batch-size", str(context), "--ubatch-size", str(context)]
     return args
+
+
+def _decision_option(arg: str) -> tuple[str, str | None]:
+    name, separator, value = arg.partition("=")
+    if name.startswith("--"):
+        name = name.replace("_", "-")
+    return _DECISION_ARG_ALIASES.get(name, name), value if separator else None
+
+
+def _valid_decision_option_value(option: str, value: str) -> bool:
+    if option == "--gpu-layers" and value in {"auto", "all"}:
+        return True
+    if len(value) > 10 or not value.isascii() or not value.isdecimal():
+        return False
+    number = int(value)
+    return number <= 2_147_483_647 and (number > 0 or option == "--gpu-layers")
+
+
+def validate_decision_descriptor_args(args: list[str]) -> str | None:
+    index = 0
+    while index < len(args):
+        option, value = _decision_option(args[index])
+        if option in _DECISION_SWITCH_OPTIONS and value is None:
+            index += 1
+            continue
+        if option in _DECISION_VALUE_OPTIONS - _DECISION_GUARDED_OPTIONS:
+            if (
+                value is None
+                and index + 1 < len(args)
+                and _valid_decision_option_value(option, args[index + 1])
+            ):
+                index += 2
+                continue
+        if args[index] in {"--host", "--port"} and value is None:
+            placeholder = "${HOST}" if args[index] == "--host" else "${PORT}"
+            if args[index + 1 : index + 2] == [placeholder]:
+                index += 2
+                continue
+        return args[index]
+    return None
+
+
+def _decision_pointer_options(engine_args: list[str]) -> dict[str, list[str]]:
+    options: dict[str, list[str]] = {}
+    index = 0
+    while index < len(engine_args):
+        option, value = _decision_option(engine_args[index])
+        if option in _DECISION_SWITCH_OPTIONS and value is None:
+            index += 1
+            continue
+        if option not in _DECISION_VALUE_OPTIONS:
+            raise DecisionEngineArgsError(
+                f"engine_args contains unsupported llama-server option {engine_args[index]!r}; "
+                "pass deliberate overrides after --",
+                field=option,
+            )
+        if value is not None:
+            raise DecisionEngineArgsError(
+                f"engine_args {option} must use a separate value", field=option
+            )
+        if index + 1 >= len(engine_args):
+            raise DecisionEngineArgsError(
+                f"engine_args {option} requires a value", field=option
+            )
+        value = engine_args[index + 1]
+        index += 1
+        if not _valid_decision_option_value(option, value):
+            raise DecisionEngineArgsError(
+                f"engine_args {option} has an invalid value", field=option
+            )
+        options.setdefault(option, []).append(value)
+        index += 1
+    return options
+
+
+def _positive_arg(options: dict[str, list[str]], flag: str) -> int:
+    values = options.get(flag, [])
+    if not values:
+        raise DecisionEngineArgsError(f"engine_args must contain {flag} N", field=flag)
+    if len(values) != 1:
+        raise DecisionEngineArgsError(
+            f"engine_args must contain {flag} exactly once", field=flag
+        )
+    return int(values[0])
+
+
+def check_decision_engine_args(weights: str, engine_args: list[str]) -> None:
+    info = read_decision_info(weights)
+    if info.decision_type is None:
+        raise DecisionEngineError(
+            f"{os.path.basename(weights)} is not a decision model: its GGUF header declares no "
+            f"'{info.architecture or '<architecture>'}.decision.type'"
+        )
+    if info.context_length is None:
+        raise DecisionEngineArgsError(
+            "cannot validate engine_args: the GGUF header declares no valid context length",
+            field="--ctx-size",
+        )
+    options = _decision_pointer_options(engine_args)
+    context = _positive_arg(options, "--ctx-size")
+    if context > info.context_length:
+        raise DecisionEngineArgsError(
+            f"engine_args --ctx-size {context} exceeds the GGUF header context {info.context_length}",
+            field="--ctx-size",
+        )
+    for flag in ("--batch-size", "--ubatch-size"):
+        if flag not in options and info.decision_type not in WHOLE_PROMPT_TYPES:
+            continue
+        batch = _positive_arg(options, flag)
+        if info.decision_type in WHOLE_PROMPT_TYPES and batch != context:
+            raise DecisionEngineArgsError(
+                f"engine_args {flag} must equal --ctx-size {context} for {info.decision_type} decision models",
+                field=flag,
+            )
 
 
 def free_port() -> int:
@@ -237,7 +358,6 @@ class TransientServer:
             "127.0.0.1",
             "--port",
             str(self.port),
-            *decision_server_args(self.weights),
             *self.extra,
         ]
 
