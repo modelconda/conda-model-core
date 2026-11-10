@@ -163,6 +163,15 @@
             }
           ]
         },
+        "request_model": {
+          "allOf": [
+            {"$ref": "#/$defs/nonEmptyNoNulString"},
+            {"anyOf": [
+              {"enum": ["${WEIGHTS}", "${MODEL_ID}"]},
+              {"not": {"pattern": "\\$\\{"}}
+            ]}
+          ]
+        },
         "extra_args": {
           "type": "boolean",
           "default": true
