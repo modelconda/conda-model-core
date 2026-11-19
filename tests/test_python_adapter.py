@@ -21,7 +21,7 @@ from conda_model_runtime.exceptions import (
 )
 
 from tests.helpers import (
-    ADAPTER_API_KEY_ENV,
+    ADAPTER_AUTH_ENV,
     ADAPTER_ENGINE,
     ADAPTER_MODULE,
     adapter_descriptor,
@@ -320,7 +320,7 @@ def test_serve_launches_the_adapter_with_the_key_in_its_environment(
         tmp_path,
         adapter_descriptor("decision", serve={"decision": adapter_serve_entry()}),
     )
-    monkeypatch.setenv(ADAPTER_API_KEY_ENV, "inherited")
+    monkeypatch.setenv(ADAPTER_AUTH_ENV, "inherited")
     pointer = make_pointer(model_id="decider", engine=ADAPTER_ENGINE, task="decision")
 
     status = dispatch.serve_model(
@@ -343,8 +343,8 @@ def test_serve_launches_the_adapter_with_the_key_in_its_environment(
         "--port",
         "9000",
     ]
-    assert kwargs["env"][ADAPTER_API_KEY_ENV] == "secret"
-    assert os.environ[ADAPTER_API_KEY_ENV] == "inherited"
+    assert kwargs["env"][ADAPTER_AUTH_ENV] == "secret"
+    assert os.environ[ADAPTER_AUTH_ENV] == "inherited"
     err = capsys.readouterr().err
     assert "http://0.0.0.0:9000/v1/systemone" in err
     assert "ignored for fake adapter runtime" in err  # extra_args is false

@@ -12,7 +12,8 @@ ANSI_STYLE = re.compile(r"\x1b\[[0-9;]*m")
 # recipe descriptor, so they exercise the adapter protocol without depending on any real engine.
 ADAPTER_ENGINE = "fake-engine"
 ADAPTER_MODULE = "fake_adapter"
-ADAPTER_API_KEY_ENV = "FAKE_ADAPTER_API_KEY"
+# The environment variable name the fake serve entry declares in ``auth.env``; never a credential.
+ADAPTER_AUTH_ENV = "FAKE_ADAPTER_AUTH"
 
 
 class Terminal(io.StringIO):
@@ -65,7 +66,7 @@ def adapter_serve_entry(module=ADAPTER_MODULE):
         ],
         "protocol": "systemone/v1",
         "endpoint": "/v1/systemone",
-        "auth": {"env": ADAPTER_API_KEY_ENV},
+        "auth": {"env": ADAPTER_AUTH_ENV},
         "extra_args": False,
     }
 
