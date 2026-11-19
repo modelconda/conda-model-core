@@ -3,6 +3,13 @@ import json
 import pytest
 from conda_model_runtime import cli, decision, dispatch
 
+from tests.helpers import (
+    ADAPTER_ENGINE,
+    adapter_descriptor,
+    adapter_serve_entry,
+    install_descriptor,
+)
+
 STATE = "Customer: I was charged twice for my order and nobody answers the phone."
 
 
@@ -196,3 +203,73 @@ def test_take_output_only_runs_for_image_models_so_text_prompts_keep_their_words
 
     assert cli.main(["run", "chat-model", "explain", "-o", "flags"]) == 0
     assert seen == [("explain -o flags", None)]
+
+
+# --- chat and serve on Python-adapter engines, resolved from an installed descriptor -------------
+
+
+def _adapter_model(monkeypatch, tmp_path, task, **descriptor):
+    """Install a fake adapter descriptor and a pointer for model ``m`` with ``task``."""
+    install_descriptor(tmp_path, adapter_descriptor(task, **descriptor))
+    pointer = {"model_id": "m", "task": task, "engine": ADAPTER_ENGINE}
+    monkeypatch.setattr(cli, "_self_prefix", lambda: str(tmp_path))
+    monkeypatch.setattr(cli, "_load_pointer", lambda prefix, model: ("ptr", pointer))
+    return pointer
+
+
+def test_cm_chat_on_a_run_only_adapter_points_at_run(monkeypatch, capsys, tmp_path):
+    _adapter_model(monkeypatch, tmp_path, "text-generation")
+
+    assert cli._cmd_chat(str(tmp_path), "m", []) == 2
+    err = capsys.readouterr().err
+    assert "cm run" in err
+    assert "serve" not in err  # the engine declares no serve path
+
+
+def test_cm_chat_and_serve_refuse_an_image_model_with_a_run_hint(
+    monkeypatch, capsys, tmp_path
+):
+    _adapter_model(monkeypatch, tmp_path, "text-to-image")
+
+    assert cli.main(["chat", "m"]) == 2
+    err = capsys.readouterr().err
+    assert "text-to-image model -- there's no chat mode" in err
+    assert 'cm run m "a red fox in snow"' in err
+
+    assert cli.main(["serve", "m"]) == 1
+    err = capsys.readouterr().err
+    assert "has no serve path here" in err
+    assert "cm run m" in err
+
+
+def test_cm_decide_and_serve_report_a_missing_adapter_python(
+    monkeypatch, capsys, tmp_path
+):
+    _adapter_model(
+        monkeypatch, tmp_path, "decision", serve={"decision": adapter_serve_entry()}
+    )
+    monkeypatch.setattr(cli, "_ensure_present", lambda *a, **k: "/weights")
+    prefix = str(tmp_path)
+
+    assert cli._cmd_decide(prefix, "m", [STATE, "--choice", "d=a,b"], []) == 1
+    assert cli._cmd_serve(prefix, "m", "127.0.0.1", "8080", None, []) == 1
+    err = capsys.readouterr().err
+    assert f"cm decide: Python not found in {prefix}" in err
+    assert f"cm serve: Python not found in {prefix}" in err
+
+
+def test_cm_serves_a_decision_model(monkeypatch, tmp_path):
+    _adapter_model(
+        monkeypatch, tmp_path, "decision", serve={"decision": adapter_serve_entry()}
+    )
+    monkeypatch.setattr(cli, "_ensure_present", lambda *a, **k: "/w")
+    calls = []
+
+    def server(prefix, pointer, host, port, api_key, extra):
+        calls.append((prefix, pointer["model_id"], host, port, api_key, extra))
+        return 0
+
+    monkeypatch.setattr(dispatch, "serve_model", server)
+
+    assert cli._cmd_serve(str(tmp_path), "m", "127.0.0.1", "8080", "k", ["-x"]) == 0
+    assert calls == [(str(tmp_path), "m", "127.0.0.1", "8080", "k", ["-x"])]
