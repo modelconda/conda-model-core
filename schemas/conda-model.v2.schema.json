@@ -1,0 +1,242 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.org/schemas/conda-model.v2.schema.json",
+  "title": "conda-model pointer, schema version 2",
+  "description": "A package-owned conda-model.json pointer. Unknown top-level and file-entry keys are permitted for forward-compatible additions; known fields remain strictly validated.",
+  "$comment": "The $id is a placeholder until a canonical publication URL is assigned. JSON Schema cannot express all runtime rules: model_id must match its installed directory; weights_subpath must equal the sole filename or be empty; filenames must be unique after NFC normalization and case folding; layout keys must be declared filenames and laid-out paths must not collide or use a file as a directory; Hugging Face source_purl revisions must equal source_revision. The runtime validator is authoritative for these cross-field checks.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "model_id",
+    "format",
+    "quant",
+    "engine",
+    "task",
+    "license",
+    "source_revision",
+    "files",
+    "weights_subpath"
+  ],
+  "additionalProperties": true,
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 2
+    },
+    "model_id": {
+      "$ref": "#/$defs/modelId"
+    },
+    "format": {
+      "$ref": "#/$defs/nonEmptyString"
+    },
+    "quant": {
+      "$ref": "#/$defs/nonEmptyString"
+    },
+    "engine": {
+      "$ref": "#/$defs/nonEmptyString"
+    },
+    "task": {
+      "$ref": "#/$defs/nonEmptyString"
+    },
+    "license": {
+      "$ref": "#/$defs/nonEmptyString"
+    },
+    "source_revision": {
+      "$ref": "#/$defs/nonEmptyString"
+    },
+    "files": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/file"
+      }
+    },
+    "weights_subpath": {
+      "type": "string"
+    },
+    "layout": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/layoutPath"
+      }
+    },
+    "interface": {
+      "type": "string",
+      "pattern": "\\S"
+    },
+    "engine_args": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/engineArg"
+      }
+    },
+    "source_purl": {
+      "type": "string",
+      "pattern": "^pkg:"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "files": {
+            "minItems": 1
+          }
+        },
+        "required": ["files"]
+      },
+      "then": {
+        "properties": {
+          "source_revision": {
+            "minLength": 40,
+            "maxLength": 40,
+            "pattern": "^[0-9a-f]{40}(?![\\s\\S])"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "format": {
+            "enum": ["safetensors", "laya", "diffusers"]
+          }
+        },
+        "required": ["format"]
+      },
+      "then": {
+        "properties": {
+          "files": {
+            "items": {
+              "properties": {
+                "filename": {
+                  "not": {
+                    "pattern": "[.][pP][yY](?![\\s\\S])"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "nonEmptyString": {
+      "type": "string",
+      "minLength": 1
+    },
+    "pathComponent": {
+      "type": "string",
+      "minLength": 1,
+      "allOf": [
+        {
+          "not": {
+            "enum": [".", ".."]
+          }
+        },
+        {
+          "not": {
+            "pattern": "[\\x00-\\x1F\\uD800-\\uDFFF<>:\"/\\\\|?*]|[ .](?![\\s\\S])"
+          }
+        },
+        {
+          "not": {
+            "pattern": "^([cC][oO][nN]|[pP][rR][nN]|[aA][uU][xX]|[nN][uU][lL]|[cC][oO][mM][1-9]|[lL][pP][tT][1-9]) *([.]|(?![\\s\\S]))"
+          }
+        }
+      ]
+    },
+    "modelId": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/pathComponent"
+        },
+        {
+          "not": {
+            "pattern": "^[eE][nN][gG][iI][nN][eE][sSſ](?![\\s\\S])"
+          }
+        }
+      ]
+    },
+    "file": {
+      "type": "object",
+      "required": ["filename", "source_url", "source_sha256", "size_bytes"],
+      "additionalProperties": true,
+      "properties": {
+        "filename": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/pathComponent"
+            },
+            {
+              "not": {
+                "pattern": "^[cC][oO][nN][dD][aA]-[mM][oO][dD][eE][lL][.][jJ][sS][oO][nN](?![\\s\\S])"
+              }
+            },
+            {
+              "not": {
+                "pattern": "^[.][cC][oO][nN][dD][aA]-[mM][oO][dD][eE][lL]-[oO][wW][nN][eE][dD]-"
+              }
+            },
+            {
+              "not": {
+                "pattern": "^[.][aA][iI][rR][lL][lL][mM]-[rR][eE][fF]-"
+              }
+            }
+          ]
+        },
+        "source_url": {
+          "type": "string",
+          "minLength": 1,
+          "format": "uri",
+          "pattern": "^[hH][tT][tT][pP][sS]://(?:[^\\x00-\\x20/?#@]*@)?(?:\\[[^\\x00-\\x20\\[\\]/?#@]+\\]|[^\\x00-\\x20:/?#@\\[\\]]+)(?::[0-9]+)?(?:[/?#][^\\x00-\\x20]*)?(?![\\s\\S])"
+        },
+        "source_sha256": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+        },
+        "size_bytes": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "layoutPath": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[^/]+(/[^/]+)?(?![\\s\\S])",
+      "allOf": [
+        {
+          "not": {
+            "pattern": "[\\x00-\\x1F\\uD800-\\uDFFF<>:\"\\\\|?*]"
+          }
+        },
+        {
+          "not": {
+            "pattern": "(^|/)[^/]*[ .](/|(?![\\s\\S]))"
+          }
+        },
+        {
+          "not": {
+            "pattern": "(^|/)[.]{1,2}(/|(?![\\s\\S]))"
+          }
+        },
+        {
+          "not": {
+            "pattern": "(^|/)([cC][oO][nN]|[pP][rR][nN]|[aA][uU][xX]|[nN][uU][lL]|[cC][oO][mM][1-9]|[lL][pP][tT][1-9]) *([.]|/|(?![\\s\\S]))"
+          }
+        }
+      ]
+    },
+    "engineArg": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[^\\x00\\uD800-\\uDFFF]+(?![\\s\\S])",
+      "not": {
+        "pattern": "^(--host|--port|--api-key|--api-key-file|--ssl-key-file|--ssl-cert-file|-m|--model)(=|(?![\\s\\S]))"
+      }
+    }
+  }
+}

@@ -160,6 +160,8 @@ def reap_orphaned_env_weights(prefix: str) -> list[str]:
     except FileNotFoundError:
         return removed
     for name in entries:
+        if name.casefold() == "engines":
+            continue
         model_dir = os.path.join(base, name)
         try:
             model_entry = os.lstat(model_dir)
@@ -257,7 +259,9 @@ def _live_cache_entries(prefix: str) -> set[str]:
             with os.scandir(model_root) as models:
                 pointer_paths = []
                 for model in models:
-                    if not model.is_dir(follow_symlinks=False):
+                    if model.name.casefold() == "engines" or not model.is_dir(
+                        follow_symlinks=False
+                    ):
                         continue
                     pointer_path = os.path.join(model.path, "conda-model.json")
                     try:

@@ -103,6 +103,10 @@ def validate_pointer(value: object) -> dict:
         )
 
     validate_path_component(pointer.get("model_id"), "model_id")
+    if pointer["model_id"].casefold() == "engines":
+        raise PointerValidationError(
+            "model_id 'engines' is reserved for engine descriptors"
+        )
     for field in ("format", "quant", "engine", "task", "license"):
         _required_string(pointer, field)
 
@@ -194,6 +198,48 @@ def validate_pointer(value: object) -> dict:
         interface = pointer["interface"]
         if not isinstance(interface, str) or not interface.strip():
             raise PointerValidationError("interface must be a non-empty string")
+    if "engine_args" in pointer:
+        engine_args = pointer["engine_args"]
+        if not isinstance(engine_args, list):
+            raise PointerValidationError("engine_args must be a list of strings")
+        forbidden = {
+            "--host",
+            "--port",
+            "--api-key",
+            "--api-key-file",
+            "--ssl-key-file",
+            "--ssl-cert-file",
+            "-m",
+            "--model",
+        }
+        for index, arg in enumerate(engine_args):
+            if not isinstance(arg, str) or not arg or "\x00" in arg:
+                raise PointerValidationError(
+                    f"engine_args[{index}] must be a non-empty string without NUL bytes"
+                )
+            try:
+                arg.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise PointerValidationError(
+                    f"engine_args[{index}] must be valid UTF-8"
+                ) from exc
+            if arg.split("=", 1)[0] in forbidden:
+                raise PointerValidationError(
+                    f"engine_args[{index}] must not set {arg.split('=', 1)[0]}: "
+                    "binding, authentication, TLS, and model selection belong to the engine descriptor"
+                )
+    if "source_purl" in pointer:
+        purl = pointer["source_purl"]
+        if not isinstance(purl, str) or not purl.startswith("pkg:"):
+            raise PointerValidationError(
+                "source_purl must be a string beginning with pkg:"
+            )
+        if purl.startswith("pkg:huggingface/"):
+            package = purl.split("?", 1)[0].split("#", 1)[0]
+            if "@" in package and package.rsplit("@", 1)[1] != revision:
+                raise PointerValidationError(
+                    "source_purl Hugging Face revision must equal source_revision"
+                )
     return pointer
 
 

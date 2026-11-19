@@ -1,0 +1,182 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.org/schemas/conda-model-engine.v1.schema.json",
+  "title": "conda-model engine descriptor, schema version 1",
+  "description": "A package-owned conda-model-engine.json descriptor. The proposed portable contract covers schema_version, engine, runtime, and task-specific serve commands; module, run, and chat are conda-model extensions. Unknown top-level, serve-entry, and auth-entry keys are permitted for forward-compatible additions; known fields remain strictly validated.",
+  "$comment": "The $id is a placeholder until a canonical publication URL is assigned. Runtime checks also require the descriptor engine to equal its directory name and the consuming pointer's engine, and select a serve entry by exact pointer task equality. Filesystem containment and symlink checks cannot be represented by JSON Schema.",
+  "type": "object",
+  "required": ["schema_version", "engine", "runtime", "serve"],
+  "additionalProperties": true,
+  "allOf": [{
+    "if": {"required": ["run"], "properties": {"run": {"anyOf": [
+      {"required": ["text-generation"], "properties": {"text-generation": {"const": "python"}}},
+      {"required": ["decision"], "properties": {"decision": {"const": "python"}}},
+      {"required": ["text-to-image"], "properties": {"text-to-image": {"const": "python"}}}
+    ]}}},
+    "then": {"required": ["module"]}
+  }],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "engine": {
+      "$ref": "#/$defs/pathComponent"
+    },
+    "runtime": {
+      "$ref": "#/$defs/nonEmptyNoNulString"
+    },
+    "module": {
+      "description": "Conda-model extension: dotted Python adapter module; required when a run task uses the python mode.",
+      "type": "string",
+      "pattern": "^[A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)*(?![\\s\\S])"
+    },
+    "run": {
+      "description": "Conda-model extension: task-to-mode map for run and decide. The python mode uses module; other modes are built into the runtime, not a general extension mechanism.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "text-generation": {"enum": ["python", "llama-cli", "mlx-generate", "vllm-generate"]},
+        "decision": {"enum": ["python", "systemone-server"]},
+        "text-to-image": {"enum": ["python"]},
+        "speech-to-text": {"enum": ["whisper-cli"]},
+        "image-text-to-text": {"enum": ["llama-mtmd"]}
+      }
+    },
+    "chat": {
+      "description": "Conda-model extension: task-to-mode map for chat; the allowed native modes are built into the runtime.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {"text-generation": {"enum": ["llama-cli", "mlx-chat"]}}
+    },
+    "serve": {
+      "description": "Portable task-specific serving metadata. Conda-model additionally requires run.decision metadata to serve decision tasks safely; this is not a schema-wide requirement.",
+      "type": "object",
+      "propertyNames": {
+        "$ref": "#/$defs/nonEmptyNoNulString"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/serveEntry"
+      }
+    }
+  },
+  "$defs": {
+    "nonEmptyNoNulString": {
+      "type": "string",
+      "minLength": 1,
+      "allOf": [
+        {
+          "pattern": "^[^\\u0000\\uD800-\\uDFFF]+(?![\\s\\S])"
+        },
+        {
+          "pattern": "[^\\u0009-\\u000D\\u001C-\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028-\\u2029\\u202F\\u205F\\u3000]"
+        }
+      ]
+    },
+    "pathComponent": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/nonEmptyNoNulString"
+        },
+        {
+          "not": {
+            "enum": [".", ".."]
+          }
+        },
+        {
+          "not": {
+            "pattern": "[\\u0000-\\u001F<>:\"/\\\\|?*]|[ .](?![\\s\\S])"
+          }
+        },
+        {
+          "not": {
+            "pattern": "^([cC][oO][nN]|[pP][rR][nN]|[aA][uU][xX]|[nN][uU][lL]|[cC][oO][mM][1-9]|[lL][pP][tT][1-9]) *([.]|(?![\\s\\S]))"
+          }
+        }
+      ]
+    },
+    "argument": {
+      "type": "string",
+      "pattern": "^(?:[^\\u0000\\uD800-\\uDFFF$]|\\$(?!\\{)|\\$\\{(?:PYTHON|PREFIX|WEIGHTS|HOST|PORT)\\})*(?![\\s\\S])"
+    },
+    "serveEntry": {
+      "type": "object",
+      "required": ["binary", "args", "protocol", "endpoint"],
+      "additionalProperties": true,
+      "properties": {
+        "binary": {
+          "anyOf": [
+            {
+              "const": "${PYTHON}"
+            },
+            {
+              "allOf": [
+                {
+                  "$ref": "#/$defs/pathComponent"
+                },
+                {
+                  "not": {
+                    "pattern": "\\$\\{"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        "args": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/argument"
+          }
+        },
+        "protocol": {
+          "$ref": "#/$defs/nonEmptyNoNulString"
+        },
+        "endpoint": {
+          "type": "string",
+          "pattern": "^/[^\\u0000\\uD800-\\uDFFF]*(?![\\s\\S])"
+        },
+        "auth": {
+          "type": "object",
+          "properties": {
+            "flag": {
+              "$ref": "#/$defs/nonEmptyNoNulString"
+            },
+            "env": {
+              "type": "string",
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*(?![\\s\\S])"
+            }
+          },
+          "additionalProperties": true,
+          "oneOf": [
+            {
+              "required": ["flag"],
+              "not": {
+                "required": ["env"]
+              }
+            },
+            {
+              "required": ["env"],
+              "not": {
+                "required": ["flag"]
+              }
+            }
+          ]
+        },
+        "request_model": {
+          "allOf": [
+            {"$ref": "#/$defs/nonEmptyNoNulString"},
+            {"anyOf": [
+              {"enum": ["${WEIGHTS}", "${MODEL_ID}"]},
+              {"not": {"pattern": "\\$\\{"}}
+            ]}
+          ]
+        },
+        "extra_args": {
+          "type": "boolean",
+          "default": true
+        }
+      }
+    }
+  }
+}

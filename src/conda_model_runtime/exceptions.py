@@ -1,11 +1,22 @@
 """Public errors raised by pointer parsing and weight materialization."""
 
 
-class PointerValidationError(ValueError):
+class AppError(Exception):
+    code = "app_error"
+
+    def __init__(self, message: str, *, context: dict | None = None) -> None:
+        self.message = message
+        self.context = dict(context or {})
+        super().__init__(message)
+
+
+class PointerValidationError(AppError, ValueError):
     """The pointer does not satisfy the supported on-disk contract."""
 
+    code = "invalid_pointer"
 
-class ModelMaterializationError(RuntimeError):
+
+class ModelMaterializationError(AppError, RuntimeError):
     """Declared model files could not be completely materialized."""
 
 
@@ -26,7 +37,7 @@ class InsufficientDiskSpaceError(ModelMaterializationError):
         )
 
 
-class InvalidPromptError(ValueError):
+class InvalidPromptError(AppError, ValueError):
     """A prompt cannot be handed to an engine binary.
 
     Prompts travel on the engine's argv, and an OS argument string cannot hold a NUL byte. A NUL in a
@@ -41,18 +52,48 @@ class InvalidPromptError(ValueError):
         )
 
 
-class DecisionRequestError(ValueError):
+class DecisionRequestError(AppError, ValueError):
     """A decision request (state + typed questions) is malformed; the message says how to fix it."""
 
 
-class DecisionResponseError(ValueError):
+class DecisionResponseError(AppError, ValueError):
     """A decision engine returned a response that does not answer the request it was given."""
 
 
-class DecisionEngineError(RuntimeError):
+class DecisionEngineError(AppError, RuntimeError):
     """A decision engine could not answer: it is missing, failed to start, crashed, or the
     installed weights are not a decision model. The message names the cause and, where the engine
     printed one, the tail of its own log."""
+
+
+class DecisionEngineArgsError(DecisionEngineError):
+    code = "invalid_decision_engine_args"
+
+    def __init__(
+        self, message: str, *, pointer_path: str | None = None, field: str | None = None
+    ) -> None:
+        self.pointer_path = pointer_path
+        self.field = field
+        super().__init__(
+            message, context={"pointer_path": pointer_path, "field": field}
+        )
+
+
+class EngineDescriptorError(AppError):
+    code = "invalid_engine_descriptor"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        engine: str | None = None,
+        pointer_path: str | None = None,
+    ) -> None:
+        self.engine = engine
+        self.pointer_path = pointer_path
+        super().__init__(
+            message, context={"engine": engine, "pointer_path": pointer_path}
+        )
 
 
 def _gib(size: int) -> str:

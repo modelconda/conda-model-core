@@ -1,10 +1,11 @@
-"""``cm`` -- the manager-neutral, activation-independent run/chat/serve verb.
+"""``cm`` -- manager-neutral, activation-independent model commands.
 
-conda users get ``conda model run|chat|serve`` from the plugin. Other package managers load no conda
-plugin, so this ``cm`` console script is their portable entry point. Its fetch, run, chat, and serve
-verbs use the same runtime handlers as the plugin. A ``pixi.toml`` task alias
+conda users get ``conda model`` from the plugin. Other package managers load no conda
+plugin, so this ``cm`` console script is their portable entry point. Its list, fetch, run, decide,
+chat, and serve verbs use the same runtime implementations as the plugin. A ``pixi.toml`` task alias
 (``model = "cm"``) therefore reads like the conda side::
 
+    pixi run model list [--json]
     pixi run model fetch [model ...]           # prefetch weights now (CI); no args = all installed
     pixi run model run   <model> "prompt"     # one-shot inference
     pixi run model decide <model> "state" --choice dept=billing,shipping   # one decision
@@ -26,32 +27,35 @@ behave identically on both sides -- including the llama-cli banner strip and the
 SCOPE / ASYMMETRY WITH THE PLUGIN (documented on purpose): the shared dispatch tables cover
 text-generation (llama.cpp, MLX, vLLM, and run-only AirLLM), decision (Laya or llama.cpp:
 ``decide``/``run`` and ``serve``), text-to-image (diffusers; ``run -o out.png``), plus
-speech-to-text and vision on the run path. The plugin
-additionally carries ``search``/``list``/``info`` introspection (repodata + pointer readers that are
-genuinely conda-flavored). This CLI stays a thin run/chat/serve/gc front end; a model whose task is
-not wired prints an honest message rather than crashing. Weight fetching -- the load-bearing
-cross-manager piece -- is identical on both sides (``ensure_weights``).
+speech-to-text and vision on the run path. Both front ends expose the read-only installed-model
+inventory through ``list [--json]``. The plugin additionally carries ``search``/``info`` introspection
+(repodata + pointer readers that are genuinely conda-flavored). A model whose task is not wired
+prints an honest message rather than crashing. Weight fetching -- the load-bearing cross-manager
+piece -- is identical on both sides (``ensure_weights``).
 """
 
 from __future__ import annotations
 
 import glob
+import json
 import os
 import sys
 
-from . import decision, dispatch, ensure
+from . import decision, dispatch, ensure, llama_server
+from .engine_descriptor import check_serve_auth, has_serve_path, serve_entry
 from .exceptions import (
+    AppError,
+    DecisionEngineArgsError,
     DecisionEngineError,
     DecisionRequestError,
     DecisionResponseError,
+    EngineDescriptorError,
     InvalidPromptError,
     ModelMaterializationError,
     PointerValidationError,
 )
+from .inventory import inventory
 from .progress import ensure_reporter
-
-# Diagnostics from the shared handlers should name the command the user typed.
-dispatch.MSG_PREFIX = "cm"
 
 
 def _err(msg: str) -> None:
@@ -89,6 +93,7 @@ def _load_pointer(prefix: str, model: str) -> tuple[str, dict] | None:
         installed = sorted(
             os.path.basename(os.path.dirname(p))
             for p in glob.glob(os.path.join(base, "*", "conda-model.json"))
+            if os.path.basename(os.path.dirname(p)).casefold() != "engines"
         )
         if installed:
             _err("  installed models: " + ", ".join(installed))
@@ -144,6 +149,7 @@ def _installed_models(prefix: str) -> list[str]:
     return sorted(
         os.path.basename(os.path.dirname(p))
         for p in glob.glob(os.path.join(base, "*", "conda-model.json"))
+        if os.path.basename(os.path.dirname(p)).casefold() != "engines"
     )
 
 
@@ -156,6 +162,7 @@ def _cmd_fetch(prefix: str, models: list[str]) -> int:
     present file in full (it ignores verification stamps). With no model args it
     prefetches every installed model. Returns non-zero if ANY named/installed model's weights could not
     be made present, so a CI step fails loudly rather than deferring the failure to run time."""
+    dispatch.MSG_PREFIX = "cm"
     targets = models or _installed_models(prefix)
     if not targets:
         _err(f"cm: no models installed in {prefix}")
@@ -179,6 +186,60 @@ def _cmd_fetch(prefix: str, models: list[str]) -> int:
     return 1 if failed else 0
 
 
+def _cmd_list(prefix: str, *, as_json: bool = False) -> int:
+    try:
+        result = inventory(prefix)
+        if as_json:
+            print(json.dumps(result))
+            return 0
+        models = result["models"]
+        if not models:
+            _err(f"cm: no models installed in {prefix}")
+            _err("  install one first, e.g.:  pixi add qwen2.5-0.5b")
+            return 0
+        rows = [("MODEL", "FORMAT", "ENGINE", "TASK", "WEIGHTS")]
+        for model in models:
+            fmt = " ".join(x for x in (model["format"], model["quant"]) if x) or "?"
+            if not model["weights_path"]:
+                status = "solve-only"
+            elif model["weights_present"]:
+                status = "present"
+            else:
+                pointer_path = os.path.join(
+                    prefix,
+                    "share",
+                    "conda-model",
+                    model["model_id"],
+                    "conda-model.json",
+                )
+                pointer = ensure.load_pointer(pointer_path)
+                pointer_dir = os.path.dirname(pointer_path)
+                status = (
+                    "incomplete"
+                    if any(
+                        os.path.lexists(os.path.join(pointer_dir, file["filename"]))
+                        for file in pointer["files"]
+                    )
+                    else "not fetched"
+                )
+            rows.append(
+                (model["model_id"], fmt, model["engine"], model["task"], status)
+            )
+    except AppError as exc:
+        _err(f"cm list: could not read installed models in {prefix}: {exc}")
+        return 1
+    except OSError:
+        _err(
+            f"cm list: could not read installed models in {prefix}; "
+            "check that the environment is accessible and you have permission to read it."
+        )
+        return 1
+    widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
+    for row in rows:
+        print("  ".join(cell.ljust(widths[i]) for i, cell in enumerate(row)).rstrip())
+    return 0
+
+
 def _cmd_run(
     prefix: str,
     model: str,
@@ -190,13 +251,18 @@ def _cmd_run(
     via the shared tables. This CLI takes prompt text positionally; --image/--audio inputs stay on
     the conda plugin (the pixi demo exercises text-gen). ``output`` is the PNG path (``-o``) for a
     text-to-image model."""
+    dispatch.MSG_PREFIX = "cm"
     loaded = _load_pointer(prefix, model)
     if loaded is None:
         return 1
     ptr_path, pointer = loaded
 
     task = pointer.get("task", "text-generation")
-    handler = dispatch._run_handler_for(pointer)
+    try:
+        handler = dispatch._run_handler_for(pointer, prefix)
+    except EngineDescriptorError as exc:
+        _err(f"cm: {exc}")
+        return 1
     if handler is None:
         engine = pointer.get("engine", "")
         _err(f"cm: '{model}' ({task} on '{engine}') is not wired for this CLI.")
@@ -261,6 +327,7 @@ def _cmd_decide(prefix: str, model: str, tokens: list[str], extra: list[str]) ->
 
     Same order as every run path: resolve the handler, validate the request, THEN materialize the
     weights, so a typo in a question costs no download."""
+    dispatch.MSG_PREFIX = "cm"
     loaded = _load_pointer(prefix, model)
     if loaded is None:
         return 1
@@ -272,14 +339,22 @@ def _cmd_decide(prefix: str, model: str, tokens: list[str], extra: list[str]) ->
         _err(f"cm: '{model}' is a {task} model, not a decision model.")
         _err(f'  usage:  cm run {model} "your prompt"')
         return 2
-    handler = dispatch._run_handler_for(pointer)
+    try:
+        handler = dispatch._run_handler_for(pointer, prefix)
+    except EngineDescriptorError as exc:
+        _err(f"cm: {exc}")
+        return 1
     if handler is None:
-        _err(f"cm: '{model}' (decision on '{engine}') is not wired for this CLI.")
-        _err("  Decisions are wired for laya-engine and llamacpp-engine.")
+        _err(f"cm: '{model}' (decision on '{engine}') has no decision run path here.")
         return 1
     try:
         request, as_json = decision.parse_cli(f"cm decide {model}", tokens)
-        decision.check_limits(request, engine)
+        decision.check_limits(
+            request,
+            "systemone-server"
+            if handler is dispatch._run_llamacpp_decision
+            else "python",
+        )
     except DecisionRequestError as exc:
         _err(f"cm decide: {exc}")
         _err(
@@ -295,11 +370,24 @@ def _cmd_decide(prefix: str, model: str, tokens: list[str], extra: list[str]) ->
             _err(f"cm: model '{model}' declares no runnable weights")
         return 1
     try:
+        if handler is dispatch._run_llamacpp_decision:
+            try:
+                llama_server.check_decision_engine_args(
+                    weights, pointer.get("engine_args", [])
+                )
+            except DecisionEngineArgsError as exc:
+                raise DecisionEngineArgsError(
+                    f"{ptr_path}: {exc}", pointer_path=ptr_path, field=exc.field
+                ) from exc
+            except DecisionEngineError as exc:
+                raise DecisionEngineError(
+                    f"{ptr_path}: {exc}", context={"pointer_path": ptr_path}
+                ) from exc
         return handler(
             prefix,
             weights,
             request,
-            extra,
+            [*pointer.get("engine_args", []), *extra],
             as_json=as_json,
             model=pointer.get("model_id", model),
         )
@@ -327,6 +415,7 @@ def _pointer_task(prefix: str, model: str) -> str | None:
 def _cmd_chat(prefix: str, model: str, extra: list[str]) -> int:
     """INTERACTIVE chat REPL, dispatching to the engine's own REPL (llama.cpp / MLX) via the shared
     ``_ENGINE_CHAT`` table. vLLM and non-text models get an honest redirect, matching the plugin."""
+    dispatch.MSG_PREFIX = "cm"
     loaded = _load_pointer(prefix, model)
     if loaded is None:
         return 1
@@ -335,9 +424,15 @@ def _cmd_chat(prefix: str, model: str, extra: list[str]) -> int:
     task = pointer.get("task", "text-generation")
     engine = pointer.get("engine", "")
     if task == decision.TASK:
+        try:
+            entry = serve_entry(prefix, dict(pointer, _pointer_path=ptr_path))
+        except EngineDescriptorError as exc:
+            _err(f"cm chat: {exc}")
+            entry = None
         _err(f"cm: '{model}' is a decision model -- there's no chat mode.")
         _err(f'  one-shot:  cm decide {model} "state" --choice ID=a,b,c')
-        _err(f"  endpoint:  cm serve  {model}          (POST /v1/systemone)")
+        if entry is not None:
+            _err(f"  endpoint:  cm serve  {model}          (POST {entry['endpoint']})")
         return 2
     if task == dispatch.TEXT_TO_IMAGE:
         _err(f"cm: '{model}' is a text-to-image model -- there's no chat mode.")
@@ -346,11 +441,20 @@ def _cmd_chat(prefix: str, model: str, extra: list[str]) -> int:
     if task != "text-generation":
         _err(f"cm: '{model}' is a {task} model -- there's no chat mode. Use `run`.")
         return 2
-    handler = dispatch._ENGINE_CHAT.get(engine)
+    try:
+        handler = dispatch._chat_handler_for(pointer, prefix)
+    except EngineDescriptorError as exc:
+        _err(f"cm chat: {exc}")
+        return 1
     if handler is None:
+        try:
+            can_serve = has_serve_path(prefix, dict(pointer, _pointer_path=ptr_path))
+        except EngineDescriptorError as exc:
+            _err(f"cm chat: {exc}")
+            return 1
         _err(f"cm: the '{engine}' engine has no interactive REPL.")
         _err(f'  one-shot:  cm run   {model} "your prompt"')
-        if dispatch._serve_handler_for(pointer) is not None:
+        if can_serve:
             _err(f"  endpoint:  cm serve {model}")
         return 2
 
@@ -365,7 +469,8 @@ def _cmd_chat(prefix: str, model: str, extra: list[str]) -> int:
 def _cmd_serve(
     prefix: str, model: str, host: str, port: str, api_key: str | None, extra: list[str]
 ) -> int:
-    """Serve the model over an OpenAI-compatible endpoint via the shared ``_ENGINE_SERVERS`` table."""
+    """Serve the model using its installed engine descriptor."""
+    dispatch.MSG_PREFIX = "cm"
     loaded = _load_pointer(prefix, model)
     if loaded is None:
         return 1
@@ -373,8 +478,13 @@ def _cmd_serve(
 
     task = pointer.get("task", "text-generation")
     engine = pointer.get("engine", "")
-    handler = dispatch._serve_handler_for(pointer)
-    if handler is None:
+    pointer = dict(pointer, _pointer_path=ptr_path)
+    try:
+        entry = serve_entry(prefix, pointer)
+    except EngineDescriptorError as exc:
+        _err(f"cm serve: {exc}")
+        return 1
+    if entry is None:
         _err(f"cm: '{model}' ({task} on '{engine}') has no serve path here.")
         _err(
             "  Serving is wired for text-generation (llama.cpp, MLX, vLLM; OpenAI-compatible)"
@@ -384,14 +494,19 @@ def _cmd_serve(
             _err(f'  one-shot:  cm run {model} "a red fox in snow" [-o fox.png]')
         return 1
 
+    try:
+        check_serve_auth(pointer, entry, api_key)
+    except EngineDescriptorError as exc:
+        _err(f"cm serve: {exc}")
+        return 1
     weights = _ensure_present(ptr_path, prefix, model)
     if not weights:
         if weights is not None:
             _err(f"cm: model '{model}' declares no runnable weights")
         return 1
     try:
-        return handler(prefix, weights, host, port, api_key, extra)
-    except DecisionEngineError as exc:
+        return dispatch.serve_model(prefix, pointer, host, port, api_key, extra)
+    except (DecisionEngineError, EngineDescriptorError) as exc:
         _err(f"cm serve: {exc}")
         return 1
 
@@ -406,7 +521,8 @@ def _split_passthrough(argv: list[str]) -> tuple[list[str], list[str]]:
 
 
 _USAGE = (
-    "usage: cm <verb> ...  (verbs: fetch, run, decide, chat, serve, gc)\n"
+    "usage: cm <verb> ...  (verbs: list, fetch, run, decide, chat, serve, gc)\n"
+    "  cm list [--json]          list installed models without fetching weights\n"
     "  cm fetch [model ...]      prefetch weights now (CI), no args = all installed\n"
     '  cm run   <model> "prompt" [--verbose] [-- native-engine-flags]\n'
     "           (--verbose: raw engine output instead of the adapter's one-line progress)\n"
@@ -448,6 +564,7 @@ def _parse_serve_opts(tokens: list[str]) -> tuple[str, dict]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    dispatch.MSG_PREFIX = "cm"
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv and argv[0] in ("-h", "--help"):
         print(_USAGE)
@@ -457,6 +574,12 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     verb = argv[0]
+
+    if verb == "list":
+        if argv[1:] not in ([], ["--json"]):
+            _err("usage: cm list [--json]")
+            return 2
+        return _cmd_list(_self_prefix(), as_json=argv[1:] == ["--json"])
 
     # `cm gc [prefix]` -> manual cache reclaim (pixi has no uninstall hook).
     # Resolve the prefix HERE (via CONDA_MODEL_PREFIX / the bin-adjacent walk) rather than letting
