@@ -265,14 +265,9 @@ def _cmd_run(
         return 1
     if handler is None:
         engine = pointer.get("engine", "")
-        _err(f"cm: '{model}' ({task} on '{engine}') is not wired for this CLI.")
         _err(
-            "  This manager-neutral runner covers text-generation (llama.cpp, MLX, vLLM, AirLLM) and"
+            f"cm: '{model}' has no run handler for {task} on {engine}. Inspect it with `cm list --json`."
         )
-        _err(
-            "  text-to-image (diffusers). For ASR/vision file inputs or introspection use the"
-        )
-        _err("  conda-model plugin's `conda model` verb.")
         return 1
     if task == decision.TASK:
         _err(
