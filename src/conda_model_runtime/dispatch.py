@@ -106,29 +106,25 @@ def _python_executable(prefix: str) -> str | None:
 def _strip_llama_cli_banner(out: str, prompt: str) -> str:
     """Return only the generated text from llama-cli's one-shot stdout.
 
-    llama-cli (conversation/-st mode) prints an interactive-UI preamble (a logo, a build/model header,
-    an "available commands:" list) then echoes the prompt as ``> <prompt>``, THEN the answer, then a
-    ``[ Prompt: .. t/s ]`` timing line and ``Exiting...``. We keep the slice between the prompt-echo
-    and the timing/exit trailer. If we can't find the markers (a future llama.cpp reshuffle), we return
-    the raw output rather than risk swallowing the answer -- degrade to noisy, never to empty.
+    Strip the UI around a unique, exact prompt echo. Leave unfamiliar or ambiguous output intact.
     """
     lines = out.splitlines()
-    start = None
-    for i, ln in enumerate(lines):
-        s = ln.strip()
-        # The prompt echo line: "> <prompt>" (prompt may be truncated/wrapped, so match the "> " lead
-        # and, when possible, the prompt text). Take the LAST such line before generation.
-        if s.startswith(">"):
-            start = i
-    if start is None:
-        return out  # markers gone -> don't risk hiding the answer
-    body = []
-    for ln in lines[start + 1 :]:
-        s = ln.strip()
-        if s.startswith("[ Prompt:") or s == "Exiting..." or s.startswith("[ EOG"):
-            break
-        body.append(ln)
-    text = "\n".join(body).strip()
+    echo = f"> {prompt}".splitlines()
+    echoes = [
+        i
+        for i, line in enumerate(lines)
+        if line == echo[0] and lines[i : i + len(echo)] == echo
+    ]
+    if len(echoes) != 1:
+        return out
+    body = lines[echoes[0] + len(echo) :]
+    while body and (
+        not body[-1].strip()
+        or body[-1].strip() == "Exiting..."
+        or body[-1].lstrip().startswith(("[ Prompt:", "[ EOG"))
+    ):
+        body.pop()
+    text = "\n".join(body).strip("\n")
     return (text + "\n") if text else out
 
 
