@@ -12,7 +12,7 @@ caller wrote. The request and response follow the ``/v1/systemone`` shape::
                                    "confidence": float, ...}, ...}, ...}
 
 This module is the ONLY place that shape is defined. ``cm decide`` and ``conda model decide`` build
-and validate a request here, the engine (the ``conda-model-laya`` adapter, or llama.cpp's
+and validate a request here, the engine (llama.cpp's
 ``llama-server``) validates it again, and the runtime validates the engine's response before
 printing it. It is contract only: stdlib, no engine code. The one engine-aware piece is
 ``limits_for``, the per-engine caps a request is checked against before an engine is started.

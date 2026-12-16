@@ -98,7 +98,7 @@
       "if": {
         "properties": {
           "format": {
-            "enum": ["safetensors", "laya", "diffusers"]
+            "enum": ["safetensors", "diffusers"]
           }
         },
         "required": ["format"]

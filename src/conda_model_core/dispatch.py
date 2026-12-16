@@ -14,7 +14,7 @@ adapter module launched with the target Python in isolated mode, or a small inli
 
 The one exception is ``decide`` on llama.cpp: llama.cpp ships no one-shot decision CLI, so it runs
 a temporary ``llama-server`` for one request (``llama_server.TransientServer``). Both decision paths
-(that one and the Laya adapter) raise the typed ``Decision*Error``s from ``exceptions``, which the
+(that one and the Python adapters) raise the typed ``Decision*Error``s from ``exceptions``, which the
 front ends catch, and both end with the same ``✓ <model>  N questions answered in Xs`` line.
 
 Message prefix: the caller sets ``MSG_PREFIX`` -- ``"conda model"`` for the plugin and ``"cm"`` for
@@ -327,7 +327,7 @@ def _run_vllm(
 # Raw engine output instead of the AirLLM adapter's status line (``--verbose`` on both front ends).
 # The variable is inherited by the adapter process, which reads it itself.
 VERBOSE_ENV = "CONDA_MODEL_VERBOSE"
-# Tells an engine adapter (AirLLM, Laya) which verb the user typed, so its notices name it (see
+# Tells an engine adapter (AirLLM, diffusers) which verb the user typed, so its notices name it (see
 # MSG_PREFIX).
 MSG_PREFIX_ENV = "CONDA_MODEL_MSG_PREFIX"
 
@@ -365,7 +365,7 @@ def _run_llamacpp_decision(
 
     Progress is one ``progress.StatusLine`` named ``model`` (the pointer's ``model_id``; the GGUF
     file's stem if a caller gives none), ending in the same ``✓ <model>  N questions answered in
-    Xs`` summary the Laya adapter prints. Off a terminal only that summary prints. With
+    Xs`` summary. Off a terminal only that summary prints. With
     ``--verbose`` / ``CONDA_MODEL_VERBOSE=1`` the line is off and llama-server's own log shows.
 
     Raises ``DecisionRequestError`` (over a cap, or the server's 400), ``DecisionEngineError`` (no
@@ -405,7 +405,7 @@ def _run_llamacpp_decision(
 
 
 def _answered(count: int, seconds: float) -> str:
-    """The decision summary after ``✓ <model>``, worded as the Laya adapter words it."""
+    """The decision summary after ``✓ <model>``, worded the same for every engine."""
     from .progress import fmt_elapsed
 
     noun = "question" if count == 1 else "questions"

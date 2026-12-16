@@ -4,7 +4,7 @@ llama.cpp ships no one-shot decision CLI. A decision is answered by ``llama-serv
 0.6.0 and later), so ``cm decide`` / ``conda model decide`` on a GGUF decision model start one on a
 free loopback port, wait for ``/health``, POST one request, and always stop it again. ``cm serve``
 runs the same server in the foreground. Nothing here reimplements inference. Failures raise the
-same typed ``Decision*Error``s as the Laya adapter path; the status line is drawn by the caller
+same typed ``Decision*Error``s as the other decision paths; the status line is drawn by the caller
 (``dispatch._run_llamacpp_decision``).
 
 Model launch flags come from the pointer's ``engine_args``. The GGUF header is read only to guard

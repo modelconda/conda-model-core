@@ -24,10 +24,10 @@ PAYLOADS = {
 
 def _pointer(**overrides) -> dict:
     defaults = {
-        "model_id": "laya-model",
-        "format": "laya",
+        "model_id": "decision-model",
+        "format": "safetensors",
         "quant": "f16",
-        "engine": "laya-engine",
+        "engine": "decision-engine",
         "task": "decision",
         "interface": "systemone/v1",
         "source_revision": REVISION,
@@ -87,7 +87,7 @@ def test_pointer_rejects_a_blank_interface(interface):
         ensure.validate_pointer(_pointer(interface=interface))
 
 
-def test_laya_pointer_may_not_declare_python_files():
+def test_safetensors_pointer_may_not_declare_python_files():
     files = [
         *_pointer()["files"],
         dict(
@@ -96,7 +96,9 @@ def test_laya_pointer_may_not_declare_python_files():
         ),
     ]
 
-    with pytest.raises(PointerValidationError, match="laya pointers must not declare"):
+    with pytest.raises(
+        PointerValidationError, match="safetensors pointers must not declare"
+    ):
         ensure.validate_pointer(_pointer(files=files))
 
 

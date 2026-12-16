@@ -25,7 +25,7 @@ Step 4 is THE SAME code the plugin's ``conda model`` verb uses (``dispatch``), s
 behave identically on both sides -- including the llama-cli banner strip and the MLX chat REPL.
 
 SCOPE / ASYMMETRY WITH THE PLUGIN (documented on purpose): the shared dispatch tables cover
-text-generation (llama.cpp, MLX, vLLM, and run-only AirLLM), decision (Laya or llama.cpp:
+text-generation (llama.cpp, MLX, vLLM, and run-only AirLLM), decision (llama.cpp:
 ``decide``/``run`` and ``serve``), text-to-image (diffusers; ``run -o out.png``), plus
 speech-to-text and vision on the run path. Both front ends expose the read-only installed-model
 inventory through ``list [--json]``. The plugin additionally carries ``search``/``info`` introspection
@@ -484,7 +484,7 @@ def _cmd_serve(
         _err(
             "  Serving is wired for text-generation (llama.cpp, MLX, vLLM; OpenAI-compatible)"
         )
-        _err("  and decision (laya-engine, llamacpp-engine; /v1/systemone).")
+        _err("  and decision (llamacpp-engine; /v1/systemone).")
         if task == dispatch.TEXT_TO_IMAGE:
             _err(f'  one-shot:  cm run {model} "a red fox in snow" [-o fox.png]')
         return 1
