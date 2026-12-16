@@ -196,7 +196,7 @@ def load_descriptor(prefix: str, engine: str) -> dict:
         ) from exc
     except EngineDescriptorError as exc:
         compatibility_hint = (
-            " Upgrade the conda-model runtime in the frontend environment if this "
+            " Upgrade conda-model-core in the frontend environment if this "
             "descriptor was produced by a newer engine."
         )
         raise EngineDescriptorError(
