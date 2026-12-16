@@ -1,6 +1,6 @@
 import os
 
-from conda_model_runtime import cli, dispatch
+from conda_model_core import cli, dispatch
 
 
 def test_cm_run_verbose_sets_the_env_and_leaves_the_prompt(monkeypatch):

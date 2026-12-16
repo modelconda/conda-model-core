@@ -2,8 +2,8 @@ import io
 import json
 
 import pytest
-from conda_model_runtime import decision
-from conda_model_runtime.exceptions import DecisionRequestError, DecisionResponseError
+from conda_model_core import decision
+from conda_model_core.exceptions import DecisionRequestError, DecisionResponseError
 
 
 def test_build_request_from_every_flag_form():

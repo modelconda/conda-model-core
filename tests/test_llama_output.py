@@ -1,4 +1,4 @@
-from conda_model_runtime.dispatch import _strip_llama_cli_banner
+from conda_model_core.dispatch import _strip_llama_cli_banner
 
 
 def test_strip_banner_keeps_quoted_answer():

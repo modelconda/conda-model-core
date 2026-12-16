@@ -1,7 +1,7 @@
 import json
 
 import pytest
-from conda_model_runtime import cli, decision, dispatch
+from conda_model_core import cli, decision, dispatch
 
 from tests.helpers import (
     ADAPTER_ENGINE,

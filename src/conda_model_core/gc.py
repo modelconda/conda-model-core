@@ -12,8 +12,8 @@ leaves behind files materialized by the runtime. This module therefore does two 
   2. sweep the shared cache for derived layer-shard dirs and blobs that are now unreferenced
      (``st_nlink <= 1``), then drop the verification stamps of blobs that are gone.
 
-    python -m conda_model_runtime.gc            # reap+sweep for THIS env's root
-    python -m conda_model_runtime.gc <prefix>   # reap+sweep for another env's root
+    python -m conda_model_core.gc            # reap+sweep for THIS env's root
+    python -m conda_model_core.gc <prefix>   # reap+sweep for another env's root
 
 It is invokable as a pixi task. ``st_nlink`` remains the refcount for same-filesystem hardlinks.
 Per-file receipts cover the copy fallback when the cache is on another filesystem.

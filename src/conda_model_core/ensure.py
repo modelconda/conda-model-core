@@ -577,14 +577,14 @@ def ensure_weights(
 
 
 def _main(argv: list[str]) -> int:
-    """``python -m conda_model_runtime.ensure <pointer.json>`` -> ensure, then print the resolved path.
+    """``python -m conda_model_core.ensure <pointer.json>`` -> ensure, then print the resolved path.
 
     The trailing stdout line is the absolute weights path, so shell callers (doc-summarizer) can
     capture it with a command substitution after the fetch has run.
     """
     if not argv:
         print(
-            "usage: python -m conda_model_runtime.ensure <conda-model.json>",
+            "usage: python -m conda_model_core.ensure <conda-model.json>",
             file=sys.stderr,
         )
         return 2

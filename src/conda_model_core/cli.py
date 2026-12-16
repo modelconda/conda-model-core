@@ -19,7 +19,7 @@ Mechanism for the overlapping verbs:
      so it works whether or not any env is "activated".
   2. read the model's per-env ``conda-model.json`` pointer (laid down as package content);
   3. call ``ensure_weights`` -- lazy, check-first materialization on first use;
-  4. hand off via ``conda_model_runtime.dispatch`` to the engine's OWN binary in the prefix.
+  4. hand off via ``conda_model_core.dispatch`` to the engine's OWN binary in the prefix.
 
 Step 4 is THE SAME code the plugin's ``conda model`` verb uses (``dispatch``), so run/chat/serve
 behave identically on both sides -- including the llama-cli banner strip and the MLX chat REPL.

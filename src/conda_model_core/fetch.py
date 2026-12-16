@@ -253,7 +253,7 @@ def _fmt_eta(seconds: float) -> str:
 
 
 def _render_bar(done: int, total: int, elapsed: float = 0.0, width: int = 28) -> None:
-    # Progress goes to STDERR, never stdout: the `python -m conda_model_runtime.ensure` entry point
+    # Progress goes to STDERR, never stdout: the `python -m conda_model_core.ensure` entry point
     # reserves stdout for the single machine-readable resolved-path line that shell callers capture
     # (doc-summarizer). stderr is still a live terminal stream (conda's pre-transaction action and a
     # pixi run both show it), so the bar remains visible. Single carriage-returned line updates in
@@ -309,7 +309,7 @@ def download_to_cache(
     start = time.monotonic()
     rendered = False
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "conda-model-runtime"})
+        req = urllib.request.Request(url, headers={"User-Agent": "conda-model-core"})
         with (
             urllib.request.urlopen(req, timeout=30) as resp,
             tempfile.NamedTemporaryFile(

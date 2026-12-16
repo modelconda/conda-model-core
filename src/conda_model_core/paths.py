@@ -19,7 +19,9 @@ import tempfile
 import time
 
 CACHE_MARKER = ".conda-model-cache-v1"
-_CACHE_MARKER_CONTENT = "owned by conda-model-runtime\n"
+_CACHE_MARKER_CONTENT = "owned by conda-model-core\n"
+# Caches created before the package rename carry the old content. Accept it so they stay usable.
+_LEGACY_CACHE_MARKER_CONTENT = "owned by conda-model-runtime\n"
 # Engine-derived artifacts (AirLLM layer shards) live beside the blobs, keyed by a content digest.
 DERIVED_DIRNAME = "derived"
 AIRLLM_ENGINE_DIR = "airllm"
@@ -78,7 +80,7 @@ def cache_is_owned_path(cache: str) -> bool:
             return (opened.st_dev, opened.st_ino) == (
                 marker_stat.st_dev,
                 marker_stat.st_ino,
-            ) and fh.read() == _CACHE_MARKER_CONTENT
+            ) and fh.read() in (_CACHE_MARKER_CONTENT, _LEGACY_CACHE_MARKER_CONTENT)
     except (OSError, UnicodeError):
         return False
 

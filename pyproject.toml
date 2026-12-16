@@ -3,7 +3,7 @@ requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "conda-model-runtime"
+name = "conda-model-core"
 version = "0.1.0"
 description = "Conda-free weight materialization for conda-model packages (works under conda, mamba, pixi)"
 requires-python = ">=3.10"
@@ -13,7 +13,7 @@ dependencies = []
 
 [project.scripts]
 # The portable run verb. The generated console script supplies native POSIX and Windows launchers.
-cm = "conda_model_runtime.cli:main"
+cm = "conda_model_core.cli:main"
 
 [tool.setuptools]
-packages = ["conda_model_runtime"]
+packages = ["conda_model_core"]
