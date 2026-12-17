@@ -43,4 +43,6 @@ jobs:
         with:
           pixi-version: v0.74.0
           environments: ${{ matrix.environment }}
-      - run: pixi run --locked --environment ${{ matrix.environment }} test
+      - run: pixi run --locked --environment "$COMPAT_ENVIRONMENT" test
+        env:
+          COMPAT_ENVIRONMENT: ${{ matrix.environment }}
