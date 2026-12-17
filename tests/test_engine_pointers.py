@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import pytest
+
 from conda_model_core import ensure
 from conda_model_core.exceptions import PointerValidationError
-
 from tests.helpers import file_entry
 from tests.helpers import pointer as make_pointer
 

@@ -6,9 +6,9 @@ import io
 import time
 
 import pytest
+
 from conda_model_core import progress
 from conda_model_core.progress import ERASE_LINE, StatusLine
-
 from tests.helpers import ANSI_STYLE, Terminal
 
 

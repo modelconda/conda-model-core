@@ -13,13 +13,13 @@ import os
 import subprocess
 
 import pytest
+
 from conda_model_core import decision, dispatch
 from conda_model_core.exceptions import (
     DecisionEngineError,
     DecisionResponseError,
     InvalidPromptError,
 )
-
 from tests.helpers import (
     ADAPTER_AUTH_ENV,
     ADAPTER_ENGINE,

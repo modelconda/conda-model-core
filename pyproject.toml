@@ -1,19 +1,66 @@
 [build-system]
-requires = ["setuptools>=61"]
+requires = ["setuptools>=77", "setuptools-scm>=8"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "conda-model-core"
-version = "0.2.0"
-description = "Conda-free weight materialization for conda-model packages (works under conda, mamba, pixi)"
+dynamic = ["version"]
+description = "Fetch, verify, and run conda model packages under conda, pixi, mamba, or micromamba"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
-# Zero third-party dependencies on purpose: stdlib urllib only, so this package installs anywhere and
-# stays a pure, per-model-agnostic MECHANISM. All fetch POLICY lives in each model's conda-model.json.
+# Zero third-party dependencies on purpose: stdlib urllib only, so this package installs anywhere.
+# All fetch policy lives in each model's conda-model.json.
 dependencies = []
 
+[project.urls]
+Repository = "https://github.com/modelconda/conda-model-core"
+
 [project.scripts]
-# The portable run verb. The generated console script supplies native POSIX and Windows launchers.
 cm = "conda_model_core.cli:main"
 
-[tool.setuptools]
-packages = ["conda_model_core"]
+[tool.setuptools_scm]
+
+[tool.pytest.ini_options]
+addopts = "-ra --strict-markers"
+testpaths = ["tests"]
+markers = ["posix(reason): needs POSIX shell scripts, flock or symlinks; skipped on Windows"]
+
+[tool.ruff]
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "FA", "I", "ISC", "RUF100", "T10", "TCH", "UP", "W"]
+
+[tool.pixi.workspace]
+channels = ["https://repo.anaconda.com/pkgs/main"]
+platforms = ["linux-64", "linux-aarch64", "osx-arm64", "win-64"]
+
+[tool.pixi.dependencies]
+python = ">=3.10"
+
+[tool.pixi.pypi-dependencies]
+conda-model-core = { path = ".", editable = true }
+
+[tool.pixi.feature.dev.dependencies]
+pytest = ">=8"
+ruff = ">=0.9"
+
+[tool.pixi.feature.dev.tasks]
+test = { cmd = "pytest", description = "Run the tests" }
+lint = { cmd = "ruff check src tests", description = "Check Python source" }
+format = { cmd = "ruff format src tests", description = "Format Python source" }
+format-check = { cmd = "ruff format --check src tests", description = "Check Python formatting" }
+check = { depends-on = ["lint", "format-check", "test"], description = "Run all checks" }
+
+[tool.pixi.feature.compat310.dependencies]
+python = "3.10.*"
+
+[tool.pixi.feature.compat314.dependencies]
+python = "3.14.*"
+
+[tool.pixi.environments]
+dev = { features = ["dev"] }
+compat310 = { features = ["dev", "compat310"] }
+compat314 = { features = ["dev", "compat314"] }

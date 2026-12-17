@@ -13,16 +13,10 @@ htmlcov/
 # setuptools build metadata
 *.egg-info/
 
-# Rendered from the .md source
-*.pdf
 # pixi environments
 .pixi/*
 !.pixi/config.toml
 
-# Documentation output
-docs/_build/
-docs/node_modules/
-docs/_static/mermaid/
 
 # setuptools build output
 build/

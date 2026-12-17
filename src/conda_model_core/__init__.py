@@ -20,7 +20,3 @@ metadata.
   * gc.py      -- manual cache reclaim for managers that run no uninstall hook (e.g. pixi)
   * cli.py     -- ``cm``: the manager-neutral run verb ($PREFIX/bin resolver)
 """
-
-from __future__ import annotations
-
-__version__ = "0.1.0"
