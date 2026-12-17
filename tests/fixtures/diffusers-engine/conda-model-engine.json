@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "engine": "diffusers-engine",
+  "runtime": "conda-model-diffusers",
+  "module": "conda_model_diffusers",
+  "run": {"text-to-image": "python"},
+  "serve": {}
+}

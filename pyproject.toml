@@ -46,6 +46,7 @@ conda-model-core = { path = ".", editable = true }
 [tool.pixi.feature.dev.dependencies]
 pytest = ">=8"
 ruff = ">=0.9"
+jsonschema = ">=4"
 
 [tool.pixi.feature.dev.tasks]
 test = { cmd = "pytest", description = "Run the tests" }

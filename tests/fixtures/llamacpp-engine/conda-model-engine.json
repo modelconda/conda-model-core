@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "engine": "llamacpp-engine",
+  "runtime": "llama.cpp",
+  "run": {"text-generation": "llama-cli", "decision": "systemone-server", "image-text-to-text": "llama-mtmd"},
+  "chat": {"text-generation": "llama-cli"},
+  "serve": {
+    "text-generation": {
+      "binary": "llama-server",
+      "args": ["-m", "${WEIGHTS}", "--host", "${HOST}", "--port", "${PORT}"],
+      "protocol": "openai",
+      "request_model": "${MODEL_ID}",
+      "endpoint": "/v1",
+      "auth": {"flag": "--api-key"}
+    },
+    "decision": {
+      "binary": "llama-server",
+      "args": ["-m", "${WEIGHTS}", "--host", "${HOST}", "--port", "${PORT}"],
+      "protocol": "systemone/v1",
+      "endpoint": "/v1/systemone",
+      "auth": {"flag": "--api-key"}
+    }
+  }
+}

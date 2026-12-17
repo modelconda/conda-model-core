@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "engine": "airllm-engine",
+  "runtime": "conda-model-airllm",
+  "module": "conda_model_airllm",
+  "run": {"text-generation": "python"},
+  "serve": {}
+}

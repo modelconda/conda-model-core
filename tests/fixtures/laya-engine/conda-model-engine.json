@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "engine": "laya-engine",
+  "runtime": "conda-model-laya",
+  "module": "conda_model_laya",
+  "run": {"decision": "python"},
+  "serve": {
+    "decision": {
+      "binary": "${PYTHON}",
+      "args": ["-I", "-m", "conda_model_laya", "serve", "${PREFIX}", "${WEIGHTS}", "--host", "${HOST}", "--port", "${PORT}"],
+      "protocol": "systemone/v1",
+      "endpoint": "/v1/systemone",
+      "auth": {"env": "LAYA_API_KEY"},
+      "extra_args": false
+    }
+  }
+}
