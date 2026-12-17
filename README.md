@@ -28,7 +28,7 @@ Recipes live in [modelconda/recipes](https://github.com/modelconda/recipes).
 pixi run --locked --environment dev check
 ```
 
-`check` runs Ruff, the format check, and the tests. `compat310` and `compat314` run the tests on
+`check` runs Ruff, the format check, and the tests. `compat311` and `compat314` run the tests on
 the oldest and newest supported Python.
 
 The design is described in
