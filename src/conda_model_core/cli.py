@@ -397,14 +397,43 @@ def _cmd_decide(prefix: str, model: str, tokens: list[str], extra: list[str]) ->
         return 1
 
 
-def _pointer_task(prefix: str, model: str) -> str | None:
-    """The installed model's task, or None if its pointer cannot be read (the verb reports why)."""
+def _read_pointer_quietly(prefix: str, model: str) -> dict | None:
+    """The installed model's pointer, or None if it cannot be read (the verb reports why)."""
     try:
         ensure.validate_path_component(model, "model name")
         path = os.path.join(prefix, "share", "conda-model", model, "conda-model.json")
-        return ensure.load_pointer(path).get("task", "text-generation")
+        return ensure.load_pointer(path)
     except (OSError, ValueError):
         return None
+
+
+def _pointer_task(prefix: str, model: str) -> str | None:
+    """The installed model's task, or None if its pointer cannot be read (the verb reports why)."""
+    pointer = _read_pointer_quietly(prefix, model)
+    return None if pointer is None else pointer.get("task", "text-generation")
+
+
+def _check_format(prefix: str, model: str, wanted: str) -> bool:
+    """Whether the installed build of ``model`` has format ``wanted``.
+
+    A package manager picks the build when it installs the model, so ``cm`` can't switch formats.
+    On a mismatch this prints the installed format and how to install the wanted one, and returns
+    False. An unreadable pointer passes, so the verb reports the real problem."""
+    pointer = _read_pointer_quietly(prefix, model)
+    if pointer is None:
+        return True
+    installed = pointer["format"].casefold()
+    if installed == wanted:
+        return True
+    _err(
+        f"cm: {model} is installed as {installed} {pointer['quant']}, not {wanted}. "
+        "cm runs the installed build."
+    )
+    _err(
+        f"  To use {wanted}, install `{model}[build={wanted}_*]` if this platform has that build,"
+    )
+    _err(f"  or run `conda model install {model} --format {wanted}`.")
+    return False
 
 
 def _cmd_chat(prefix: str, model: str, extra: list[str]) -> int:
@@ -519,8 +548,9 @@ _USAGE = (
     "usage: cm <verb> ...  (verbs: list, fetch, run, decide, chat, serve, gc)\n"
     "  cm list [--json]          list installed models without fetching weights\n"
     "  cm fetch [model ...]      prefetch weights now (CI), no args = all installed\n"
-    '  cm run   <model> "prompt" [--verbose] [-- native-engine-flags]\n'
+    '  cm run   <model> "prompt" [--verbose] [--format F] [-- native-engine-flags]\n'
     "           (--verbose: raw engine output instead of the adapter's one-line progress)\n"
+    "           (--format F: stop unless the installed build has format F, such as gguf or mlx)\n"
     '  cm run   <image-model> "prompt" [-o out.png] [-- --seed N --steps N --width W --height H]\n'
     "           (text-to-image models write one PNG and print its path)\n"
     '  cm decide <model> "state"|@file|- [--choice ID=a,b,c] [--score ID=low,high]\n'
@@ -615,11 +645,19 @@ def main(argv: list[str] | None = None) -> int:
     if verb == "chat":
         return _cmd_chat(prefix, model, extra)
 
-    # run/decide: remaining pre-`--` tokens are the input, minus our own `--verbose` flag.
+    # run/decide: remaining pre-`--` tokens are the input, minus our own `--verbose` and
+    # `--format` flags.
     words = before[1:]
     if "--verbose" in words:
         words = [word for word in words if word != "--verbose"]
         os.environ[dispatch.VERBOSE_ENV] = "1"
+    try:
+        words, wanted = _take_format(words)
+    except ValueError as exc:
+        _err(f"cm {verb}: {exc}")
+        return 2
+    if wanted is not None and not _check_format(prefix, model, wanted):
+        return 1
     task = _pointer_task(prefix, model)
     if verb == "decide" or task == decision.TASK:
         return _cmd_decide(prefix, model, words, extra)
@@ -631,6 +669,35 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         return _cmd_run(prefix, model, " ".join(words), extra, output=output)
     return _cmd_run(prefix, model, " ".join(words), extra)
+
+
+def _take_format(words: list[str]) -> tuple[list[str], str | None]:
+    """Pull ``--format F`` / ``--format=F`` out of a run's words, lowercased.
+
+    Raises ``ValueError`` for a missing or repeated value."""
+    rest: list[str] = []
+    wanted: str | None = None
+    i = 0
+    while i < len(words):
+        word = words[i]
+        if word == "--format":
+            if i + 1 >= len(words) or not words[i + 1].strip():
+                raise ValueError("--format needs a format, such as gguf or mlx")
+            value = words[i + 1]
+            i += 2
+        elif word.startswith("--format="):
+            value = word.split("=", 1)[1]
+            if not value.strip():
+                raise ValueError("--format needs a format, such as gguf or mlx")
+            i += 1
+        else:
+            rest.append(word)
+            i += 1
+            continue
+        if wanted is not None:
+            raise ValueError("give --format once")
+        wanted = value.strip().casefold()
+    return rest, wanted
 
 
 def _take_output(words: list[str]) -> tuple[list[str], str | None]:

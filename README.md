@@ -18,6 +18,14 @@ $ pixi add qwen2.5-0.5b
 $ pixi run cm run qwen2.5-0.5b "In one sentence, what is conda?"
 ```
 
+The package manager picks a model's format when it installs it. `cm run --format mlx` checks that
+it picked MLX, and stops with an install hint if it didn't:
+
+```console
+$ pixi exec -c modelconda -c conda-forge -s 'qwen2.5-0.5b[build=mlx_*]' -- \
+    cm run qwen2.5-0.5b --format mlx "In one sentence, what is conda?"
+```
+
 The packages come from the `modelconda` channel on anaconda.org, which is built against
 conda-forge. A pixi workspace needs both channels: `channels = ["modelconda", "conda-forge"]`.
 Recipes live in [modelconda/recipes](https://github.com/modelconda/recipes).
