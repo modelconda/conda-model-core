@@ -16,19 +16,21 @@ top.
 Install a model into an environment, activate it, and run the model with `cm`:
 
 ```console
-$ conda create -n qwen --override-channels -c modelconda -c conda-forge qwen2.5-0.5b
+$ conda create -n qwen -c modelconda qwen2.5-0.5b
 $ conda activate qwen
 $ cm run qwen2.5-0.5b "In one sentence, what is conda?"
 ```
 
 The packages come from the `modelconda` channel on anaconda.org, which is built against
-conda-forge. `--override-channels` keeps other channels such as defaults out of the environment.
+conda-forge. With [Miniforge](https://conda-forge.org/download/), conda-forge is already the
+configured channel. If your conda uses the defaults channel instead, use
+`--override-channels -c modelconda -c conda-forge`.
 
 The package manager picks a model's format when it installs it. `cm run --format mlx` checks that
 it picked MLX, and stops with an install hint if it didn't. On Apple Silicon:
 
 ```console
-$ conda create -n qwen-mlx --override-channels -c modelconda -c conda-forge 'qwen2.5-0.5b[build=mlx_*]'
+$ conda create -n qwen-mlx -c modelconda 'qwen2.5-0.5b[build=mlx_*]'
 $ conda activate qwen-mlx
 $ cm run qwen2.5-0.5b --format mlx "In one sentence, what is conda?"
 ```
