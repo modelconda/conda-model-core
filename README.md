@@ -23,8 +23,8 @@ conda-forge. A pixi workspace needs both channels: `channels = ["modelconda", "c
 Recipes live in [modelconda/recipes](https://github.com/modelconda/recipes).
 
 Weights hosted on Hugging Face download anonymously, which Hugging Face rate-limits per IP address.
-If `HF_TOKEN` is set, or you've run `hf auth login`, `conda-model-core` sends that token to
-`huggingface.co` and gets your account's higher limits. It sends the token to no other host.
+If `HF_TOKEN` is set, `conda-model-core` sends it to `huggingface.co` and gets your account's
+higher limits. It sends the token to no other host.
 
 ## Develop
 

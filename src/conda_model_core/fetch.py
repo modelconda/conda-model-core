@@ -21,7 +21,6 @@ import sys
 import tempfile
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
 from typing import TYPE_CHECKING
 
@@ -34,55 +33,6 @@ if TYPE_CHECKING:
 _MB = 1024 * 1024
 _GB = 1024 * _MB
 _SHA256 = re.compile(r"[0-9a-f]{64}")
-# Rate limits and transient server errors are retried before any byte is written.
-_RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
-_RETRIES = 4
-_MAX_WAIT = 60.0
-
-
-def _hf_token() -> str | None:
-    """The Hugging Face token huggingface_hub would use: ``HF_TOKEN``, then the login file."""
-    token = os.environ.get("HF_TOKEN", "").strip()
-    if token:
-        return token
-    home = os.environ.get("HF_HOME") or os.path.join(
-        os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
-        "huggingface",
-    )
-    try:
-        with open(os.environ.get("HF_TOKEN_PATH") or os.path.join(home, "token")) as f:
-            return f.read().strip() or None
-    except OSError:
-        return None
-
-
-def _request(url: str) -> urllib.request.Request:
-    req = urllib.request.Request(url, headers={"User-Agent": "conda-model-core"})
-    parts = urllib.parse.urlsplit(url)
-    if (
-        parts.scheme == "https"
-        and parts.hostname == "huggingface.co"
-        and (token := _hf_token())
-    ):
-        # Unredirected, so the token never follows Hugging Face's redirect to its CDN.
-        req.add_unredirected_header("Authorization", f"Bearer {token}")
-    return req
-
-
-def _open(req: urllib.request.Request):
-    """``urlopen`` that waits out rate limits and transient server errors."""
-    for attempt in range(_RETRIES + 1):
-        try:
-            return urllib.request.urlopen(req, timeout=30)
-        except urllib.error.HTTPError as exc:
-            if exc.code not in _RETRY_STATUSES or attempt == _RETRIES:
-                raise
-            # ponytail: Retry-After in seconds only. An HTTP date falls back to the backoff.
-            retry_after = (exc.headers or {}).get("Retry-After", "")
-            wait = float(retry_after) if retry_after.isdigit() else 2.0 ** (attempt + 1)
-            exc.close()
-            time.sleep(min(wait, _MAX_WAIT))
-    raise AssertionError("unreachable")
 
 
 def file_matches(
@@ -359,8 +309,25 @@ def download_to_cache(
     start = time.monotonic()
     rendered = False
     try:
+        req = urllib.request.Request(url, headers={"User-Agent": "conda-model-core"})
+        token = os.environ.get("HF_TOKEN", "").strip()
+        if token and url.startswith("https://huggingface.co/"):
+            # Unredirected, so the token doesn't follow Hugging Face's redirect to its CDN.
+            req.add_unredirected_header("Authorization", f"Bearer {token}")
+        # Wait out rate limits and transient server errors, up to four retries.
+        for attempt in range(5):
+            try:
+                resp = urllib.request.urlopen(req, timeout=30)
+                break
+            except urllib.error.HTTPError as exc:
+                if exc.code not in (429, 500, 502, 503, 504) or attempt == 4:
+                    raise
+                retry_after = exc.headers.get("Retry-After", "")
+                exc.close()
+                wait = int(retry_after) if retry_after.isdigit() else 2 ** (attempt + 1)
+                time.sleep(min(wait, 60))
         with (
-            _open(_request(url)) as resp,
+            resp,
             tempfile.NamedTemporaryFile(
                 mode="wb",
                 dir=cache,

@@ -64,28 +64,21 @@ def test_valid_cache_hit_avoids_network(tmp_path, monkeypatch):
     ) == str(cached)
 
 
-def _download(file, prefix):
-    return fetch.download_to_cache(
-        file["source_url"],
-        file["source_sha256"],
-        file["size_bytes"],
-        prefix,
-        file["filename"],
-    )
-
-
-def _http_error(code, retry_after=None):
-    headers = {"Retry-After": retry_after} if retry_after else {}
-    return fetch.urllib.error.HTTPError(
-        "https://example.org/m", code, "error", headers, None
-    )
-
-
-def test_download_waits_out_rate_limits_and_server_errors(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("codes", "retry_after", "waits"),
+    [([429, 503], "3", [3, 3]), ([502], None, [2])],
+)
+def test_download_waits_out_rate_limits_and_server_errors(
+    tmp_path, monkeypatch, codes, retry_after, waits
+):
     payload = b"verified"
     file = _file("model.gguf", payload)
-    errors = [_http_error(429, "3"), _http_error(503)]
-    waits = []
+    headers = {"Retry-After": retry_after} if retry_after else {}
+    errors = [
+        fetch.urllib.error.HTTPError(file["source_url"], code, "error", headers, None)
+        for code in codes
+    ]
+    slept = []
 
     def urlopen(*args, **kwargs):
         if errors:
@@ -93,77 +86,80 @@ def test_download_waits_out_rate_limits_and_server_errors(tmp_path, monkeypatch)
         return _response(payload)
 
     monkeypatch.setattr(fetch.urllib.request, "urlopen", urlopen)
-    monkeypatch.setattr(fetch.time, "sleep", waits.append)
+    monkeypatch.setattr(fetch.time, "sleep", slept.append)
 
-    result = _download(file, str(tmp_path / "prefix"))
+    result = fetch.download_to_cache(
+        file["source_url"],
+        file["source_sha256"],
+        file["size_bytes"],
+        str(tmp_path / "prefix"),
+        file["filename"],
+    )
 
     assert Path(result).read_bytes() == payload
-    assert waits == [3.0, 4.0]
+    assert slept == waits
 
 
-def test_download_gives_up_after_repeated_rate_limits(tmp_path, monkeypatch):
-    file = _file("model.gguf", b"verified")
-    waits = []
-
-    def urlopen(*args, **kwargs):
-        raise _http_error(429, "600")
-
-    monkeypatch.setattr(fetch.urllib.request, "urlopen", urlopen)
-    monkeypatch.setattr(fetch.time, "sleep", waits.append)
-
-    with pytest.raises(fetch.ModelMaterializationError, match="429"):
-        _download(file, str(tmp_path / "prefix"))
-    assert waits == [fetch._MAX_WAIT] * fetch._RETRIES
-
-
-def test_download_does_not_retry_client_errors(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("code", "attempts"), [(429, 5), (404, 1)])
+def test_download_gives_up_on_client_errors_and_repeated_limits(
+    tmp_path, monkeypatch, code, attempts
+):
     file = _file("model.gguf", b"verified")
     calls = []
 
     def urlopen(*args, **kwargs):
         calls.append(1)
-        raise _http_error(404)
+        raise fetch.urllib.error.HTTPError(
+            file["source_url"], code, "error", {"Retry-After": "600"}, None
+        )
 
     monkeypatch.setattr(fetch.urllib.request, "urlopen", urlopen)
-    monkeypatch.setattr(fetch.time, "sleep", lambda s: pytest.fail("should not wait"))
+    monkeypatch.setattr(fetch.time, "sleep", lambda seconds: None)
 
-    with pytest.raises(fetch.ModelMaterializationError, match="404"):
-        _download(file, str(tmp_path / "prefix"))
-    assert calls == [1]
-
-
-@pytest.fixture
-def no_hf_login(tmp_path, monkeypatch):
-    for name in ("HF_TOKEN", "HF_TOKEN_PATH"):
-        monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("HF_HOME", str(tmp_path / "hf"))
-    return tmp_path / "hf"
+    with pytest.raises(fetch.ModelMaterializationError, match=str(code)):
+        fetch.download_to_cache(
+            file["source_url"],
+            file["source_sha256"],
+            file["size_bytes"],
+            str(tmp_path / "prefix"),
+            file["filename"],
+        )
+    assert len(calls) == attempts
 
 
-@pytest.mark.parametrize("source", ["env", "login file"])
-def test_hf_token_goes_only_to_huggingface(no_hf_login, monkeypatch, source):
-    if source == "env":
-        monkeypatch.setenv("HF_TOKEN", " hf_secret\n")
-    else:
-        no_hf_login.mkdir()
-        (no_hf_login / "token").write_text("hf_secret\n", encoding="utf-8")
+@pytest.mark.parametrize(
+    ("url", "sent"),
+    [
+        ("https://huggingface.co/org/repo/resolve/abc/model.gguf", True),
+        ("https://example.org/model.gguf", False),
+        ("https://huggingface.co.evil.example/model.gguf", False),
+    ],
+)
+def test_hf_token_goes_only_to_huggingface(tmp_path, monkeypatch, url, sent):
+    payload = b"verified"
+    file = _file("model.gguf", payload)
+    requests = []
 
-    req = fetch._request("https://huggingface.co/org/repo/resolve/abc/model.gguf")
+    def urlopen(req, **kwargs):
+        requests.append(req)
+        return _response(payload)
 
-    assert req.unredirected_hdrs["Authorization"] == "Bearer hf_secret"
-    assert "Authorization" not in req.headers  # not copied onto redirects
-    for url in (
-        "https://example.org/model.gguf",
-        "http://huggingface.co/m.gguf",
-        "https://huggingface.co.evil.example/m.gguf",
-    ):
-        assert not fetch._request(url).has_header("Authorization")
+    monkeypatch.setenv("HF_TOKEN", "hf_secret")
+    monkeypatch.setattr(fetch.urllib.request, "urlopen", urlopen)
 
+    fetch.download_to_cache(
+        url,
+        file["source_sha256"],
+        file["size_bytes"],
+        str(tmp_path / "prefix"),
+        file["filename"],
+    )
 
-def test_no_hf_token_sends_no_authorization(no_hf_login):
-    req = fetch._request("https://huggingface.co/org/repo/resolve/abc/model.gguf")
-
-    assert not req.has_header("Authorization")
+    (req,) = requests
+    assert req.unredirected_hdrs.get("Authorization") == (
+        "Bearer hf_secret" if sent else None
+    )
+    assert "Authorization" not in req.headers  # never copied onto the CDN redirect
 
 
 def test_corrupt_cache_hit_is_repaired(tmp_path, monkeypatch):
