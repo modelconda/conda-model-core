@@ -42,6 +42,10 @@ $ cm run qwen2.5-0.5b --format mlx "In one sentence, what is conda?"
 
 Recipes live in [modelconda/recipes](https://github.com/modelconda/recipes).
 
+Weights hosted on Hugging Face download anonymously, which Hugging Face rate-limits per IP address.
+If `HF_TOKEN` is set, `conda-model-core` sends it to `huggingface.co` and gets your account's
+higher limits. It sends the token to no other host.
+
 ## Develop
 
 ```bash

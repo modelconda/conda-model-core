@@ -64,6 +64,104 @@ def test_valid_cache_hit_avoids_network(tmp_path, monkeypatch):
     ) == str(cached)
 
 
+@pytest.mark.parametrize(
+    ("codes", "retry_after", "waits"),
+    [([429, 503], "3", [3, 3]), ([502], None, [2])],
+)
+def test_download_waits_out_rate_limits_and_server_errors(
+    tmp_path, monkeypatch, codes, retry_after, waits
+):
+    payload = b"verified"
+    file = _file("model.gguf", payload)
+    headers = {"Retry-After": retry_after} if retry_after else {}
+    errors = [
+        fetch.urllib.error.HTTPError(file["source_url"], code, "error", headers, None)
+        for code in codes
+    ]
+    slept = []
+
+    def urlopen(*args, **kwargs):
+        if errors:
+            raise errors.pop(0)
+        return _response(payload)
+
+    monkeypatch.setattr(fetch.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(fetch.time, "sleep", slept.append)
+
+    result = fetch.download_to_cache(
+        file["source_url"],
+        file["source_sha256"],
+        file["size_bytes"],
+        str(tmp_path / "prefix"),
+        file["filename"],
+    )
+
+    assert Path(result).read_bytes() == payload
+    assert slept == waits
+
+
+@pytest.mark.parametrize(("code", "attempts"), [(429, 5), (404, 1)])
+def test_download_gives_up_on_client_errors_and_repeated_limits(
+    tmp_path, monkeypatch, code, attempts
+):
+    file = _file("model.gguf", b"verified")
+    calls = []
+
+    def urlopen(*args, **kwargs):
+        calls.append(1)
+        raise fetch.urllib.error.HTTPError(
+            file["source_url"], code, "error", {"Retry-After": "600"}, None
+        )
+
+    monkeypatch.setattr(fetch.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(fetch.time, "sleep", lambda seconds: None)
+
+    with pytest.raises(fetch.ModelMaterializationError, match=str(code)):
+        fetch.download_to_cache(
+            file["source_url"],
+            file["source_sha256"],
+            file["size_bytes"],
+            str(tmp_path / "prefix"),
+            file["filename"],
+        )
+    assert len(calls) == attempts
+
+
+@pytest.mark.parametrize(
+    ("url", "sent"),
+    [
+        ("https://huggingface.co/org/repo/resolve/abc/model.gguf", True),
+        ("https://example.org/model.gguf", False),
+        ("https://huggingface.co.evil.example/model.gguf", False),
+    ],
+)
+def test_hf_token_goes_only_to_huggingface(tmp_path, monkeypatch, url, sent):
+    payload = b"verified"
+    file = _file("model.gguf", payload)
+    requests = []
+
+    def urlopen(req, **kwargs):
+        requests.append(req)
+        return _response(payload)
+
+    monkeypatch.setenv("HF_TOKEN", "hf_secret")
+    monkeypatch.setattr(fetch.urllib.request, "urlopen", urlopen)
+
+    fetch.download_to_cache(
+        url,
+        file["source_sha256"],
+        file["size_bytes"],
+        str(tmp_path / "prefix"),
+        file["filename"],
+    )
+
+    (req,) = requests
+    assert req.unredirected_hdrs.get("Authorization") == (
+        "Bearer hf_secret" if sent else None
+    )
+    assert "Authorization" not in req.headers  # never copied onto the CDN redirect
+
+
 def test_corrupt_cache_hit_is_repaired(tmp_path, monkeypatch):
     payload = b"verified"
     file = _file("model.gguf", payload)

@@ -310,8 +310,24 @@ def download_to_cache(
     rendered = False
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "conda-model-core"})
+        token = os.environ.get("HF_TOKEN", "").strip()
+        if token and url.startswith("https://huggingface.co/"):
+            # Unredirected, so the token doesn't follow Hugging Face's redirect to its CDN.
+            req.add_unredirected_header("Authorization", f"Bearer {token}")
+        # Wait out rate limits and transient server errors, up to four retries.
+        for attempt in range(5):
+            try:
+                resp = urllib.request.urlopen(req, timeout=30)
+                break
+            except urllib.error.HTTPError as exc:
+                if exc.code not in (429, 500, 502, 503, 504) or attempt == 4:
+                    raise
+                retry_after = exc.headers.get("Retry-After", "")
+                exc.close()
+                wait = int(retry_after) if retry_after.isdigit() else 2 ** (attempt + 1)
+                time.sleep(min(wait, 60))
         with (
-            urllib.request.urlopen(req, timeout=30) as resp,
+            resp,
             tempfile.NamedTemporaryFile(
                 mode="wb",
                 dir=cache,
