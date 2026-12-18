@@ -23,7 +23,6 @@ jobs:
           persist-credentials: false
       - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
         with:
-          pixi-version: v0.87.0
           environments: dev
       - run: pixi run --locked --environment dev check
 
@@ -41,7 +40,6 @@ jobs:
           persist-credentials: false
       - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
         with:
-          pixi-version: v0.87.0
           environments: ${{ matrix.environment }}
       - run: pixi run --locked --environment "$COMPAT_ENVIRONMENT" test
         shell: bash
