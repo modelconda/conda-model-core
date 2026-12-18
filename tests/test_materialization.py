@@ -132,6 +132,40 @@ def test_download_does_not_retry_client_errors(tmp_path, monkeypatch):
     assert calls == [1]
 
 
+@pytest.fixture
+def no_hf_login(tmp_path, monkeypatch):
+    for name in ("HF_TOKEN", "HF_TOKEN_PATH"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "hf"))
+    return tmp_path / "hf"
+
+
+@pytest.mark.parametrize("source", ["env", "login file"])
+def test_hf_token_goes_only_to_huggingface(no_hf_login, monkeypatch, source):
+    if source == "env":
+        monkeypatch.setenv("HF_TOKEN", " hf_secret\n")
+    else:
+        no_hf_login.mkdir()
+        (no_hf_login / "token").write_text("hf_secret\n", encoding="utf-8")
+
+    req = fetch._request("https://huggingface.co/org/repo/resolve/abc/model.gguf")
+
+    assert req.unredirected_hdrs["Authorization"] == "Bearer hf_secret"
+    assert "Authorization" not in req.headers  # not copied onto redirects
+    for url in (
+        "https://example.org/model.gguf",
+        "http://huggingface.co/m.gguf",
+        "https://huggingface.co.evil.example/m.gguf",
+    ):
+        assert not fetch._request(url).has_header("Authorization")
+
+
+def test_no_hf_token_sends_no_authorization(no_hf_login):
+    req = fetch._request("https://huggingface.co/org/repo/resolve/abc/model.gguf")
+
+    assert not req.has_header("Authorization")
+
+
 def test_corrupt_cache_hit_is_repaired(tmp_path, monkeypatch):
     payload = b"verified"
     file = _file("model.gguf", payload)
