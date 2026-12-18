@@ -64,6 +64,74 @@ def test_valid_cache_hit_avoids_network(tmp_path, monkeypatch):
     ) == str(cached)
 
 
+def _download(file, prefix):
+    return fetch.download_to_cache(
+        file["source_url"],
+        file["source_sha256"],
+        file["size_bytes"],
+        prefix,
+        file["filename"],
+    )
+
+
+def _http_error(code, retry_after=None):
+    headers = {"Retry-After": retry_after} if retry_after else {}
+    return fetch.urllib.error.HTTPError(
+        "https://example.org/m", code, "error", headers, None
+    )
+
+
+def test_download_waits_out_rate_limits_and_server_errors(tmp_path, monkeypatch):
+    payload = b"verified"
+    file = _file("model.gguf", payload)
+    errors = [_http_error(429, "3"), _http_error(503)]
+    waits = []
+
+    def urlopen(*args, **kwargs):
+        if errors:
+            raise errors.pop(0)
+        return _response(payload)
+
+    monkeypatch.setattr(fetch.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(fetch.time, "sleep", waits.append)
+
+    result = _download(file, str(tmp_path / "prefix"))
+
+    assert Path(result).read_bytes() == payload
+    assert waits == [3.0, 4.0]
+
+
+def test_download_gives_up_after_repeated_rate_limits(tmp_path, monkeypatch):
+    file = _file("model.gguf", b"verified")
+    waits = []
+
+    def urlopen(*args, **kwargs):
+        raise _http_error(429, "600")
+
+    monkeypatch.setattr(fetch.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(fetch.time, "sleep", waits.append)
+
+    with pytest.raises(fetch.ModelMaterializationError, match="429"):
+        _download(file, str(tmp_path / "prefix"))
+    assert waits == [fetch._MAX_WAIT] * fetch._RETRIES
+
+
+def test_download_does_not_retry_client_errors(tmp_path, monkeypatch):
+    file = _file("model.gguf", b"verified")
+    calls = []
+
+    def urlopen(*args, **kwargs):
+        calls.append(1)
+        raise _http_error(404)
+
+    monkeypatch.setattr(fetch.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(fetch.time, "sleep", lambda s: pytest.fail("should not wait"))
+
+    with pytest.raises(fetch.ModelMaterializationError, match="404"):
+        _download(file, str(tmp_path / "prefix"))
+    assert calls == [1]
+
+
 def test_corrupt_cache_hit_is_repaired(tmp_path, monkeypatch):
     payload = b"verified"
     file = _file("model.gguf", payload)

@@ -33,6 +33,26 @@ if TYPE_CHECKING:
 _MB = 1024 * 1024
 _GB = 1024 * _MB
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+# Rate limits and transient server errors are retried before any byte is written.
+_RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
+_RETRIES = 4
+_MAX_WAIT = 60.0
+
+
+def _open(req: urllib.request.Request):
+    """``urlopen`` that waits out rate limits and transient server errors."""
+    for attempt in range(_RETRIES + 1):
+        try:
+            return urllib.request.urlopen(req, timeout=30)
+        except urllib.error.HTTPError as exc:
+            if exc.code not in _RETRY_STATUSES or attempt == _RETRIES:
+                raise
+            # ponytail: Retry-After in seconds only. An HTTP date falls back to the backoff.
+            retry_after = (exc.headers or {}).get("Retry-After", "")
+            wait = float(retry_after) if retry_after.isdigit() else 2.0 ** (attempt + 1)
+            exc.close()
+            time.sleep(min(wait, _MAX_WAIT))
+    raise AssertionError("unreachable")
 
 
 def file_matches(
@@ -311,7 +331,7 @@ def download_to_cache(
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "conda-model-core"})
         with (
-            urllib.request.urlopen(req, timeout=30) as resp,
+            _open(req) as resp,
             tempfile.NamedTemporaryFile(
                 mode="wb",
                 dir=cache,
