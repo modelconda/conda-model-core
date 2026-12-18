@@ -32,4 +32,4 @@ pixi run --locked --environment dev check
 the oldest and newest supported Python.
 
 The design is described in
-[how it works](https://modelconda.org/conda-model/how-it-works/).
+[how it works](https://modelconda.github.io/conda-model/how-it-works/).

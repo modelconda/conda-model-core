@@ -16,7 +16,7 @@ and runs them as `python -I -m <module>` in the target environment.
 ## Stable names in 0.2
 
 Adapters and applications depend on `conda-model-core >=0.2,<0.3` and import the names listed in
-[how it works](https://modelconda.org/conda-model/how-it-works/#where-the-code-lives-and-the-plugincore-split).
+[how it works](https://modelconda.github.io/conda-model/how-it-works/#where-the-code-lives-and-the-plugincore-split).
 Keep them working for every 0.2 release. A breaking change to one of them needs a new minor
 series, and the recipes repository then bumps the range in every recipe that carries it.
 
