@@ -13,21 +13,31 @@ top.
 
 ## Use it
 
-```console
-$ pixi add qwen2.5-0.5b
-$ pixi run cm run qwen2.5-0.5b "In one sentence, what is conda?"
-```
-
-The package manager picks a model's format when it installs it. `cm run --format mlx` checks that
-it picked MLX, and stops with an install hint if it didn't:
+Install a model into an environment, activate it, and run the model with `cm`:
 
 ```console
-$ pixi exec -c modelconda -c conda-forge -s 'qwen2.5-0.5b[build=mlx_*]' -- \
-    cm run qwen2.5-0.5b --format mlx "In one sentence, what is conda?"
+$ conda create -n qwen --override-channels -c modelconda -c conda-forge qwen2.5-0.5b
+$ conda activate qwen
+$ cm run qwen2.5-0.5b "In one sentence, what is conda?"
 ```
 
 The packages come from the `modelconda` channel on anaconda.org, which is built against
-conda-forge. A pixi workspace needs both channels: `channels = ["modelconda", "conda-forge"]`.
+conda-forge. `--override-channels` keeps other channels such as defaults out of the environment.
+
+The package manager picks a model's format when it installs it. `cm run --format mlx` checks that
+it picked MLX, and stops with an install hint if it didn't. On Apple Silicon:
+
+```console
+$ conda create -n qwen-mlx --override-channels -c modelconda -c conda-forge 'qwen2.5-0.5b[build=mlx_*]'
+$ conda activate qwen-mlx
+$ cm run qwen2.5-0.5b --format mlx "In one sentence, what is conda?"
+```
+
+`cm` works the same under pixi, mamba, and micromamba. In a pixi workspace with
+`channels = ["modelconda", "conda-forge"]`, run `pixi add qwen2.5-0.5b` and then
+`pixi run cm run qwen2.5-0.5b "..."`. The `conda-model` docs cover
+[pixi](https://modelconda.github.io/conda-model/pixi/) in more detail.
+
 Recipes live in [modelconda/recipes](https://github.com/modelconda/recipes).
 
 ## Develop
